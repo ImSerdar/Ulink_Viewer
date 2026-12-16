@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ulink Viewer — Multi-Account Ulinc &amp; Calendly Workspace</title>
+    <meta
+      name="description"
+      content="Multi-account Ulinc auto-login workspace with Excel/CSV roster management and side-by-side 2/3 Ulinc + 1/3 Calendly split view."
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231463cc'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='18' fill='white'%3EU%3C/text%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell" id="app-shell">
+      <!-- Top App Chrome: Roster Switcher + Generated Account Tabs + Quick Jump + Auth -->
+      <header class="top-chrome" id="top-chrome">
+        <button
+          type="button"
+          class="brand-switch is-active"
+          id="btn-toggle-roster"
+          title="Open Account Roster &amp; Excel/CSV Importer"
+        >
+          <span class="brand-mark">U</span>
+          <span>Roster</span>
+          <span class="roster-count-pill" id="roster-count-pill">0</span>
+        </button>
+
+        <div class="chrome-divider" aria-hidden="true"></div>
+
+        <nav class="tab-strip" id="account-tab-strip" aria-label="Active User Tabs">
+          <span class="tab-empty-hint" id="tab-empty-hint">
+            Import or select users below, then click Launch Workspace Tabs
+          </span>
+        </nav>
+
+        <div class="chrome-actions">
+          <div class="queue-progress-pill" id="queue-progress-pill" hidden>
+            <span id="queue-progress-text">Signing in 0/0…</span>
+          </div>
+
+          <button
+            type="button"
+            class="chrome-icon-btn"
+            id="btn-open-palette"
+            title="Search &amp; Jump to Account Tab (Ctrl/Cmd + K)"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <circle cx="11" cy="11" r="7"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <span>Jump</span>
+            <span class="kbd-hint" id="kbd-jump-hint">Ctrl+K</span>
+          </button>
+
+          <button
+            type="button"
+            class="chrome-icon-btn"
+            id="btn-open-snippets"
+            title="Outreach Snippets &amp; Text Blaze Tips"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+            </svg>
+            <span>Snippets</span>
+          </button>
+
+          <div class="chrome-divider" aria-hidden="true"></div>
+
+          <!-- Signed-Out Button -->
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            id="btn-google-signin"
+            style="height: 30px;"
+          >
+            <span>Sign in with Google</span>
+          </button>
+
+          <!-- Signed-In User Pill -->
+          <div class="auth-user-pill" id="auth-user-pill" hidden>
+            <span class="auth-user-email" id="auth-user-email"></span>
+            <button type="button" class="auth-signout-btn" id="btn-google-signout" title="Sign out">
+              Sign out
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Embedded Preview / Popup Fallback Banner -->
+      <div class="auth-fallback-banner" id="auth-fallback-banner" role="alert" hidden>
+        <span id="auth-fallback-msg">
+          Sign-in popups are restricted in embedded previews. Open the workspace in a full browser tab to sign in:
+        </span>
+        <a
+          id="auth-open-standalone-link"
+          href="/"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-sm btn-primary"
+        >
+          Open in Browser to Sign In
+        </a>
+      </div>
+
+      <!-- Main Stage: Persistent Roster Overlay + Background-Mounted Split Workspace -->
+      <main class="main-stage" id="main-stage">
+        <!-- LAYER 1: Initial / Persistent Roster & Smart Import Screen -->
+        <section class="roster-layer" id="roster-layer" aria-label="Account Roster &amp; Import">
+          <div class="roster-container">
+            <div class="roster-header">
+              <div class="roster-title-group">
+                <h1>Ulinc &amp; Calendly Account Roster</h1>
+                <p class="roster-subtitle">
+                  Drop an Excel/CSV sheet or paste rows straight from Google Sheets/Excel
+                  (<code>Name, Email, Code, Calendar</code>). Your roster stays saved to your account across devices.
+                </p>
+              </div>
+
+              <div class="roster-cta-group">
+                <button type="button" class="btn" id="btn-download-template" title="Download sample CSV template">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="7 10 12 15 17 10"></polyline>
+                    <line x1="12" y1="15" x2="12" y2="3"></line>
+                  </svg>
+                  <span>Template</span>
+                </button>
+
+                <button type="button" class="btn" id="btn-add-row">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                    <line x1="12" y1="5" x2="12" y2="19"></line>
+                    <line x1="5" y1="12" x2="19" y2="12"></line>
+                  </svg>
+                  <span>Add User</span>
+                </button>
+
+                <button type="button" class="btn btn-primary" id="btn-launch-tabs" disabled>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                    <polygon points="5 3 19 12 5 21 5 3"></polygon>
+                  </svg>
+                  <span id="launch-btn-label">Launch Workspace Tabs (0)</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Dual Intake: Drag & Drop Excel/CSV + Instant Paste from Sheets/Excel -->
+            <div class="intake-grid">
+              <div
+                class="dropzone-card"
+                id="excel-dropzone"
+                role="button"
+                tabindex="0"
+                aria-label="Upload or drop Excel or CSV file"
+              >
+                <div class="dropzone-left">
+                  <div class="dropzone-icon">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                      <polyline points="14 2 14 8 20 8"></polyline>
+                      <line x1="8" y1="13" x2="16" y2="13"></line>
+                      <line x1="8" y1="17" x2="16" y2="17"></line>
+                    </svg>
+                  </div>
+                  <div>
+                    <p class="dropzone-title">Drop Excel / CSV sheet here, or click to browse</p>
+                    <p class="dropzone-desc">
+                      Supports <code>.xlsx</code>, <code>.xls</code>, <code>.csv</code> &mdash; auto-detects
+                      <code>Name, Email, Code, Calendar</code>
+                    </p>
+                  </div>
+                </div>
+                <span class="btn btn-sm">Choose File</span>
+                <input
+                  type="file"
+                  id="hidden-file-input"
+                  accept=".xlsx,.xls,.csv,.tsv,.txt"
+                  hidden
+                />
+              </div>
+
+              <div class="paste-card">
+                <div class="paste-card-top">
+                  <div>
+                    <p class="paste-card-title">Or copy &amp; paste straight from Excel / Google Sheets</p>
+                    <p class="paste-card-desc">
+                      Highlight cells (with or without headers) and press <code>Ctrl/Cmd + V</code> below
+                    </p>
+                  </div>
+                  <button type="button" class="btn btn-sm" id="btn-load-demo">Load Sample</button>
+                </div>
+                <div class="paste-input-row">
+                  <textarea
+                    id="quick-paste-input"
+                    class="quick-paste-textarea"
+                    placeholder="Sarah Jenkins&#9;sarah@agency.io&#9;MyUlincCode!&#9;https://calendly.com/sarah/30min"
+                    aria-label="Paste spreadsheet rows here"
+                  ></textarea>
+                  <button type="button" class="btn" id="btn-parse-paste" style="height: 38px;">
+                    Import Rows
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Persistent Editable Roster Table -->
+            <div class="roster-table-card">
+              <div class="roster-toolbar">
+                <div class="roster-toolbar-left">
+                  <div class="search-input-wrap">
+                    <svg
+                      class="search-icon"
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2.2"
+                    >
+                      <circle cx="11" cy="11" r="7"></circle>
+                      <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                    </svg>
+                    <input
+                      type="search"
+                      id="roster-search-input"
+                      class="search-input"
+                      placeholder="Filter accounts by name, email, tag…"
+                      aria-label="Filter accounts"
+                    />
+                  </div>
+                  <div class="tag-filter-group" id="tag-filter-group"></div>
+                </div>
+
+                <div class="roster-toolbar-right">
+                  <button type="button" class="btn btn-sm btn-ghost" id="btn-reveal-all-codes">
+                    Show Codes
+                  </button>
+                  <button type="button" class="btn btn-sm" id="btn-export-roster">
+                    Export CSV
+                  </button>
+                  <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-roster">
+                    Clear All
+                  </button>
+                </div>
+              </div>
+
+              <div class="table-scroll">
+                <table class="roster-table" id="roster-table">
+                  <thead>
+                    <tr>
+                      <th style="width: 38px;">
+                        <input
+                          type="checkbox"
+                          id="checkbox-select-all"
+                          title="Select or deselect all accounts"
+                        />
+                      </th>
+                      <th style="min-width: 165px;">Name</th>
+                      <th style="min-width: 210px;">Ulinc Email</th>
+                      <th style="min-width: 165px;">Code (Password)</th>
+                      <th style="min-width: 265px;">Calendly / Booking Link</th>
+                      <th style="width: 108px;">Group / Pod</th>
+                      <th style="width: 118px;">Session</th>
+                      <th style="width: 96px; text-align: right;">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="roster-tbody"></tbody>
+                </table>
+              </div>
+
+              <div class="empty-roster-state" id="empty-roster-state">
+                <h3 id="empty-state-heading">No user accounts loaded yet</h3>
+                <p id="empty-state-desc">
+                  Sign in with Google or drop your <strong>Excel (.xlsx)</strong> / <strong>CSV</strong> sheet above to
+                  save your client roster and launch isolated Ulinc + Calendly tabs in your browser.
+                </p>
+                <div style="display: inline-flex; gap: 8px; flex-wrap: wrap; justify-content: center;">
+                  <button type="button" class="btn btn-primary" id="btn-empty-upload">
+                    Import Excel / CSV
+                  </button>
+                  <button type="button" class="btn" id="btn-empty-sample">
+                    Try with 3 Sample Accounts
+                  </button>
+                </div>
+              </div>
+
+              <div class="roster-footer-bar">
+                <span id="roster-summary-text">0 accounts saved</span>
+                <span>
+                  Tip: Each tab keeps its own isolated Ulinc session &amp; auto-signs into
+                  <code>https://ulinc.co/login</code>
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- LAYER 2: Locked-in 2/3 Ulinc + 1/3 Calendly Split Workspace -->
+        <section class="workspace-layer" id="workspace-layer" aria-label="Split Workspace">
+          <div class="split-workspace" id="split-workspace">
+            <!-- LEFT 2/3: Ulinc Auto-Logged-In View -->
+            <div class="ulinc-column" id="ulinc-column">
+              <div class="pane-toolbar">
+                <div class="pane-toolbar-left">
+                  <button type="button" class="icon-action-btn" id="btn-ulinc-back" title="Back">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                      <polyline points="15 18 9 12 15 6"></polyline>
+                    </svg>
+                  </button>
+                  <button type="button" class="icon-action-btn" id="btn-ulinc-forward" title="Forward">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                      <polyline points="9 18 15 12 9 6"></polyline>
+                    </svg>
+                  </button>
+                  <button type="button" class="icon-action-btn" id="btn-ulinc-reload" title="Reload Ulinc">
+                    <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                      <polyline points="23 4 23 10 17 10"></polyline>
+                      <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                    </svg>
+                  </button>
+
+                  <div class="url-status-bar">
+                    <span class="tab-status-dot" id="active-ulinc-dot"></span>
+                    <span class="url-text" id="active-ulinc-url">https://ulinc.co/login</span>
+                  </div>
+
+                  <span class="row-status-badge badge-idle" id="active-ulinc-badge">Queued</span>
+                </div>
+
+                <div class="pane-toolbar-right">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    id="btn-insert-cal-snippet"
+                    title="Copy or insert /cal outreach message with this user's Calendly link"
+                  >
+                    <span>Insert /cal</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    id="btn-relogin-active"
+                    title="Re-run auto-login for this account"
+                  >
+                    <span>Auto-Login</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="pane-alert-banner" id="ulinc-alert-banner" hidden>
+                <span id="ulinc-alert-text">Auto-login needs attention.</span>
+                <div style="display: flex; gap: 6px;">
+                  <button type="button" class="btn btn-sm" id="btn-edit-active-creds">Edit Code</button>
+                  <button type="button" class="btn btn-sm" id="btn-reset-active-session">Reset &amp; Retry</button>
+                </div>
+              </div>
+
+              <div class="webview-deck" id="ulinc-deck"></div>
+            </div>
+
+            <!-- Draggable Resizer (defaults to 66.67% / 33.33%; double-click to snap back to 2/3 : 1/3) -->
+            <div
+              class="split-resizer"
+              id="split-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              title="Drag to resize split — double-click to snap back to 2/3 Ulinc &amp; 1/3 Calendly"
+            ></div>
+
+            <!-- RIGHT 1/3: Calendly Auto-Open & Prospect Pre-fill Side Panel -->
+            <div class="calendly-column" id="calendly-column">
+              <div class="pane-toolbar">
+                <div class="pane-toolbar-left">
+                  <strong style="font-size: 12px; font-weight: 600; white-space: nowrap;">Calendly</strong>
+                  <div class="url-status-bar" style="max-width: 220px;">
+                    <span class="url-text" id="active-calendly-url">No link configured</span>
+                  </div>
+                </div>
+
+                <div class="pane-toolbar-right">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    id="btn-copy-calendly"
+                    title="Copy this user's Calendly link to clipboard (Ctrl/Cmd + Shift + C)"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                    </svg>
+                    <span id="copy-calendly-label">Copy Link</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="icon-action-btn"
+                    id="btn-open-calendly-ext"
+                    title="Open Calendly in a new browser tab"
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+                      <polyline points="15 3 21 3 21 9"></polyline>
+                      <line x1="10" y1="14" x2="21" y2="3"></line>
+                    </svg>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="icon-action-btn"
+                    id="btn-reset-ratio"
+                    title="Snap split back to exact 2/3 Ulinc + 1/3 Calendly"
+                  >
+                    <span style="font-family: var(--font-mono); font-size: 10px; font-weight: 600;">2:1</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="icon-action-btn"
+                    id="btn-collapse-calendly"
+                    title="Collapse Calendly Drawer (Ctrl/Cmd + B)"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                      <polyline points="9 18 15 12 9 6"></polyline>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Prospect Name/Email Quick-Fill Bar -->
+              <form class="prospect-prefill-bar" id="prospect-prefill-form">
+                <input
+                  type="text"
+                  id="prefill-name-input"
+                  class="prefill-input"
+                  placeholder="Prospect name (or paste Name <email>)"
+                  aria-label="Prospect Name"
+                />
+                <input
+                  type="email"
+                  id="prefill-email-input"
+                  class="prefill-input"
+                  placeholder="Prospect email"
+                  aria-label="Prospect Email"
+                />
+                <button type="submit" class="btn btn-sm" id="btn-apply-prefill" title="Pre-populate Calendly booking form">
+                  Pre-fill
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  id="btn-clear-prefill"
+                  title="Clear prospect pre-fill"
+                >
+                  Clear
+                </button>
+              </form>
+
+              <div class="webview-deck" id="calendly-deck"></div>
+            </div>
+
+            <!-- Collapsed Calendly Edge Drawer Trigger -->
+            <div
+              class="calendly-collapsed-rail"
+              id="calendly-collapsed-rail"
+              title="Expand 1/3 Calendly Panel (Ctrl/Cmd + B)"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                <polyline points="15 18 9 12 15 6"></polyline>
+              </svg>
+              <span class="rail-vertical-text">CALENDLY (1/3)</span>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Fullscreen transparent drag shield during splitter drag -->
+      <div class="drag-shield" id="drag-shield" hidden></div>
+
+      <!-- MODAL 1: Quick Account Switcher (Cmd/Ctrl + K) -->
+      <div class="modal-backdrop" id="palette-modal" hidden>
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-label="Jump to Account Tab">
+          <input
+            type="text"
+            id="palette-search-input"
+            class="palette-input"
+            placeholder="Jump to user tab by name, email, or pod…"
+          />
+          <div class="palette-list" id="palette-results-list"></div>
+        </div>
+      </div>
+
+      <!-- MODAL 2: Add Single User Account -->
+      <div class="modal-backdrop" id="add-user-modal" hidden>
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="add-user-modal-title">
+          <div class="modal-header">
+            <h2 id="add-user-modal-title">Add Ulinc Account</h2>
+            <button type="button" class="icon-action-btn" id="btn-close-add-user" aria-label="Close">✕</button>
+          </div>
+          <form class="modal-body add-user-form" id="add-user-form">
+            <div class="form-field">
+              <label for="new-user-name">Full Name</label>
+              <input type="text" id="new-user-name" required maxlength="160" placeholder="Sarah Jenkins" />
+            </div>
+            <div class="form-field">
+              <label for="new-user-email">Ulinc Login Email</label>
+              <input type="email" id="new-user-email" required maxlength="320" placeholder="sarah@company.com" />
+            </div>
+            <div class="form-field">
+              <label for="new-user-code">Code (Ulinc Password)</label>
+              <input type="text" id="new-user-code" required maxlength="256" placeholder="UlincPassword123" />
+            </div>
+            <div class="form-field">
+              <label for="new-user-calendar">Calendly / Booking Link</label>
+              <input type="text" id="new-user-calendar" maxlength="2048" placeholder="https://calendly.com/sarah/30min" />
+            </div>
+            <div class="form-field">
+              <label for="new-user-tag">Group / Pod (optional)</label>
+              <input type="text" id="new-user-tag" maxlength="80" placeholder="Pod A" />
+            </div>
+            <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px;">
+              <button type="button" class="btn" id="btn-cancel-add-user">Cancel</button>
+              <button type="submit" class="btn btn-primary">Save Account</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <!-- MODAL 3: Quick Snippets & Text Blaze Companion -->
+      <div class="modal-backdrop" id="snippets-modal" hidden>
+        <div
+          class="modal-panel modal-wide"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="snippets-modal-title"
+        >
+          <div class="modal-header">
+            <h2 id="snippets-modal-title">Outreach Snippets &amp; Text Blaze</h2>
+            <button type="button" class="icon-action-btn" id="btn-close-snippets" aria-label="Close">
+              ✕
+            </button>
+          </div>
+          <div class="modal-body">
+            <div class="ext-callout">
+              <h3>Text Blaze Browser Compatibility</h3>
+              <p style="margin-bottom: 0;">
+                Because Ulink Viewer runs directly in your browser, both the
+                <strong>Text Blaze Chrome Extension</strong> and <strong>Text Blaze Desktop</strong> work natively
+                inside every Ulinc user tab without extra configuration.
+              </p>
+            </div>
+
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
+              <div>
+                <strong style="font-size: 13px;">Per-Tab Slash Snippets</strong>
+                <div style="font-size: 11.5px; color: var(--text-secondary);">
+                  Type shortcut + <code>Space</code> inside Ulinc, or click Insert. Dynamic variables:
+                  <code>{calendly}</code>, <code>{first_name}</code>, <code>{prospect_first_name}</code>
+                </div>
+              </div>
+              <button type="button" class="btn btn-sm" id="btn-add-snippet">+ Add Snippet</button>
+            </div>
+
+            <div class="snippet-list" id="snippet-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Toast Feedback Stack -->
+      <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+    </div>
+
+    <script src="/bundle.js"></script>
+  </body>
+</html>

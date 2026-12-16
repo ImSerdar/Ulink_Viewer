@@ -6,7 +6,7 @@
     <title>Ulink Viewer — Multi-Account Ulinc &amp; Calendly Workspace</title>
     <meta
       name="description"
-      content="Multi-account Ulinc auto-login desktop workspace with persistent Excel/CSV roster management and side-by-side 2/3 Ulinc + 1/3 Calendly split view."
+      content="Multi-account Ulinc auto-login workspace with Excel/CSV roster management and side-by-side 2/3 Ulinc + 1/3 Calendly split view."
     />
     <link
       rel="icon"
@@ -19,11 +19,11 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div class="app-shell" id="app-shell">
-      <!-- Top App Chrome: Roster Switcher + Generated Account Tabs + Quick Jump -->
+      <!-- Top App Chrome: Roster Switcher + Generated Account Tabs + Quick Jump + Auth -->
       <header class="top-chrome" id="top-chrome">
         <button
           type="button"
@@ -60,22 +60,58 @@
               <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
             </svg>
             <span>Jump</span>
-            <span class="kbd-hint" id="kbd-jump-hint">⌘K</span>
+            <span class="kbd-hint" id="kbd-jump-hint">Ctrl+K</span>
           </button>
 
           <button
             type="button"
             class="chrome-icon-btn"
             id="btn-open-snippets"
-            title="Quick Snippets &amp; Text Blaze Setup"
+            title="Outreach Snippets &amp; Text Blaze Tips"
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
             </svg>
             <span>Snippets</span>
           </button>
+
+          <div class="chrome-divider" aria-hidden="true"></div>
+
+          <!-- Signed-Out Button -->
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            id="btn-google-signin"
+            style="height: 30px;"
+          >
+            <span>Sign in with Google</span>
+          </button>
+
+          <!-- Signed-In User Pill -->
+          <div class="auth-user-pill" id="auth-user-pill" hidden>
+            <span class="auth-user-email" id="auth-user-email"></span>
+            <button type="button" class="auth-signout-btn" id="btn-google-signout" title="Sign out">
+              Sign out
+            </button>
+          </div>
         </div>
       </header>
+
+      <!-- Embedded Preview / Popup Fallback Banner -->
+      <div class="auth-fallback-banner" id="auth-fallback-banner" role="alert" hidden>
+        <span id="auth-fallback-msg">
+          Sign-in popups are restricted in embedded previews. Open the workspace in a full browser tab to sign in:
+        </span>
+        <a
+          id="auth-open-standalone-link"
+          href="/"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn btn-sm btn-primary"
+        >
+          Open in Browser to Sign In
+        </a>
+      </div>
 
       <!-- Main Stage: Persistent Roster Overlay + Background-Mounted Split Workspace -->
       <main class="main-stage" id="main-stage">
@@ -87,12 +123,12 @@
                 <h1>Ulinc &amp; Calendly Account Roster</h1>
                 <p class="roster-subtitle">
                   Drop an Excel/CSV sheet or paste rows straight from Google Sheets/Excel
-                  (<code>Name, Email, Code, Calendar</code>). Accounts save locally in isolated browser sessions.
+                  (<code>Name, Email, Code, Calendar</code>). Your roster stays saved to your account across devices.
                 </p>
               </div>
 
               <div class="roster-cta-group">
-                <button type="button" class="btn" id="btn-download-template" title="Download sample Excel/CSV template">
+                <button type="button" class="btn" id="btn-download-template" title="Download sample CSV template">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                     <polyline points="7 10 12 15 17 10"></polyline>
@@ -243,12 +279,12 @@
               </div>
 
               <div class="empty-roster-state" id="empty-roster-state">
-                <h3>No user accounts loaded yet</h3>
-                <p>
-                  Drop your <strong>Excel (.xlsx)</strong> or <strong>CSV</strong> sheet above, paste cells
-                  copied from Google Sheets/Excel, or add a row manually. Your roster saves automatically.
+                <h3 id="empty-state-heading">No user accounts loaded yet</h3>
+                <p id="empty-state-desc">
+                  Sign in with Google or drop your <strong>Excel (.xlsx)</strong> / <strong>CSV</strong> sheet above to
+                  save your client roster and launch isolated Ulinc + Calendly tabs in your browser.
                 </p>
-                <div style="display: inline-flex; gap: 8px;">
+                <div style="display: inline-flex; gap: 8px; flex-wrap: wrap; justify-content: center;">
                   <button type="button" class="btn btn-primary" id="btn-empty-upload">
                     Import Excel / CSV
                   </button>
@@ -259,9 +295,9 @@
               </div>
 
               <div class="roster-footer-bar">
-                <span id="roster-summary-text">0 accounts saved locally</span>
+                <span id="roster-summary-text">0 accounts saved</span>
                 <span>
-                  Tip: Each tab runs in its own isolated browser session &amp; auto-signs into
+                  Tip: Each tab keeps its own isolated Ulinc session &amp; auto-signs into
                   <code>https://ulinc.co/login</code>
                 </span>
               </div>
@@ -314,7 +350,7 @@
                     type="button"
                     class="btn btn-sm"
                     id="btn-relogin-active"
-                    title="Re-run auto-login for this account (clears stale cookies if needed)"
+                    title="Re-run auto-login for this account"
                   >
                     <span>Auto-Login</span>
                   </button>
@@ -369,7 +405,7 @@
                     type="button"
                     class="icon-action-btn"
                     id="btn-open-calendly-ext"
-                    title="Open Calendly in default browser"
+                    title="Open Calendly in a new browser tab"
                   >
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                       <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
@@ -463,7 +499,43 @@
         </div>
       </div>
 
-      <!-- MODAL 2: Quick Snippets & Text Blaze Companion -->
+      <!-- MODAL 2: Add Single User Account -->
+      <div class="modal-backdrop" id="add-user-modal" hidden>
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="add-user-modal-title">
+          <div class="modal-header">
+            <h2 id="add-user-modal-title">Add Ulinc Account</h2>
+            <button type="button" class="icon-action-btn" id="btn-close-add-user" aria-label="Close">✕</button>
+          </div>
+          <form class="modal-body add-user-form" id="add-user-form">
+            <div class="form-field">
+              <label for="new-user-name">Full Name</label>
+              <input type="text" id="new-user-name" required maxlength="160" placeholder="Sarah Jenkins" />
+            </div>
+            <div class="form-field">
+              <label for="new-user-email">Ulinc Login Email</label>
+              <input type="email" id="new-user-email" required maxlength="320" placeholder="sarah@company.com" />
+            </div>
+            <div class="form-field">
+              <label for="new-user-code">Code (Ulinc Password)</label>
+              <input type="text" id="new-user-code" required maxlength="256" placeholder="UlincPassword123" />
+            </div>
+            <div class="form-field">
+              <label for="new-user-calendar">Calendly / Booking Link</label>
+              <input type="text" id="new-user-calendar" maxlength="2048" placeholder="https://calendly.com/sarah/30min" />
+            </div>
+            <div class="form-field">
+              <label for="new-user-tag">Group / Pod (optional)</label>
+              <input type="text" id="new-user-tag" maxlength="80" placeholder="Pod A" />
+            </div>
+            <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px;">
+              <button type="button" class="btn" id="btn-cancel-add-user">Cancel</button>
+              <button type="submit" class="btn btn-primary">Save Account</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <!-- MODAL 3: Quick Snippets & Text Blaze Companion -->
       <div class="modal-backdrop" id="snippets-modal" hidden>
         <div
           class="modal-panel modal-wide"
@@ -472,38 +544,24 @@
           aria-labelledby="snippets-modal-title"
         >
           <div class="modal-header">
-            <h2 id="snippets-modal-title">Outreach Snippets &amp; Text Blaze Integration</h2>
+            <h2 id="snippets-modal-title">Outreach Snippets &amp; Text Blaze</h2>
             <button type="button" class="icon-action-btn" id="btn-close-snippets" aria-label="Close">
               ✕
             </button>
           </div>
           <div class="modal-body">
             <div class="ext-callout">
-              <h3>Text Blaze Support</h3>
-              <p>
-                <strong>Text Blaze Desktop (Mac/Windows)</strong> works inside all Ulinc tabs automatically. If you use
-                the <strong>Text Blaze Chrome Extension</strong>, you can also load it directly into every isolated user
-                tab session below:
+              <h3>Text Blaze Browser Compatibility</h3>
+              <p style="margin-bottom: 0;">
+                Because Ulink Viewer runs directly in your browser, both the
+                <strong>Text Blaze Chrome Extension</strong> and <strong>Text Blaze Desktop</strong> work natively
+                inside every Ulinc user tab without extra configuration.
               </p>
-              <div class="ext-controls">
-                <button type="button" class="btn btn-sm" id="btn-detect-textblaze">
-                  Auto-Detect Text Blaze from Chrome
-                </button>
-                <button type="button" class="btn btn-sm" id="btn-pick-ext-folder">
-                  Select Extension Folder…
-                </button>
-                <span
-                  id="ext-status-label"
-                  style="font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary);"
-                >
-                  No Chrome extension folder linked
-                </span>
-              </div>
             </div>
 
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
               <div>
-                <strong style="font-size: 13px;">Built-in Per-Tab Slash Snippets</strong>
+                <strong style="font-size: 13px;">Per-Tab Slash Snippets</strong>
                 <div style="font-size: 11.5px; color: var(--text-secondary);">
                   Type shortcut + <code>Space</code> inside Ulinc, or click Insert. Dynamic variables:
                   <code>{calendly}</code>, <code>{first_name}</code>, <code>{prospect_first_name}</code>
@@ -521,10 +579,6 @@
       <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
     </div>
 
-    <!-- SheetJS fallback for browser preview / non-Electron drag-and-drop -->
-    <script src="../node_modules/xlsx/dist/xlsx.full.min.js"></script>
-    <script src="./shared/roster-utils.js"></script>
-    <script src="./shared/ulinc-autologin.js"></script>
-    <script src="./app.js"></script>
+    <script src="/bundle.js"></script>
   </body>
 </html>

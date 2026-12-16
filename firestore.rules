@@ -1,0 +1,171 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+// Collection: rosterAccounts
+// Document ID: auto-generated Firestore ID ({accountId})
+// Fields:
+//   - ownerId:   string    (required, immutable, 1 <= size <= 128) - UID of owning user
+//   - name:      string    (required, 1 <= size <= 160) - Ulinc account display name
+//   - email:     string    (required, 5 <= size <= 320, valid email) - Ulinc login email
+//   - code:      string    (required, 0 <= size <= 256) - Ulinc login password/code
+//   - calendar:  string    (required, 0 <= size <= 2048, "" or http/https URL) - Calendly URL
+//   - tag:       string    (required, 0 <= size <= 80) - Group/Pod filter tag
+//   - active:    bool      (required) - Selected to launch in workspace tab strip
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time on create/update)
+//
+// Collection: workspacePrefs
+// Document ID: {userId} matching request.auth.uid
+// Fields:
+//   - ownerId:           string    (required, immutable, == userId, 1 <= size <= 128)
+//   - splitRatio:        number    (required, 0.35 <= value <= 0.85)
+//   - calendlyCollapsed: bool      (required)
+//   - staggerMs:         number    (required, 1500 <= value <= 15000)
+//   - snippetsJson:      string    (required, 2 <= size <= 16000) - JSON outreach snippets
+//   - updatedAt:         timestamp (required, == request.time on create/update)
+//
+// Collection: ulincSessions
+// Document ID: {accountId}
+//   Server-owned upstream ulinc.co cookie jars managed exclusively by server.js via Admin SDK.
+//
+// Collection: proxyTickets
+// Document ID: {ticketHash}
+//   Server-owned HttpOnly iframe proxy session tickets managed exclusively by server.js via Admin SDK.
+//
+// ===============================================================
+// Access Matrix
+// ===============================================================
+// Collection: rosterAccounts/{accountId}
+//   get/list: owner only (proven by resource.data.ownerId == request.auth.uid)
+//   create:   owner only (request.resource.data.ownerId == request.auth.uid)
+//   update:   owner only -> mutable: [name, email, code, calendar, tag, active, updatedAt]
+//   delete:   owner only (resource.data.ownerId == request.auth.uid)
+//
+// Collection: workspacePrefs/{userId}
+//   get/list: owner only (proven by request.auth.uid == userId)
+//   create:   owner only (request.auth.uid == userId && ownerId == userId)
+//   update:   owner only -> mutable: [splitRatio, calendlyCollapsed, staggerMs, snippetsJson, updatedAt]
+//   delete:   owner only (request.auth.uid == userId)
+//
+// Collection: ulincSessions/{accountId}
+//   read/write: server only via Firebase Admin SDK (client denied)
+//
+// Collection: proxyTickets/{ticketHash}
+//   read/write: server only via Firebase Admin SDK (client denied)
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() >= 5
+        && email.size() <= 320
+        && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$");
+    }
+
+    function isValidOptionalUrl(url) {
+      return url is string
+        && url.size() <= 2048
+        && (url.size() == 0 || url.matches("^https://.+") || url.matches("^http://.+"));
+    }
+
+    function isValidRosterAccount(data) {
+      return hasRequiredFields(['ownerId', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 160
+        && isValidEmail(data.email)
+        && data.code is string
+        && data.code.size() <= 256
+        && isValidOptionalUrl(data.calendar)
+        && data.tag is string
+        && data.tag.size() <= 80
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspacePrefs(data) {
+      return hasRequiredFields(['ownerId', 'splitRatio', 'calendlyCollapsed', 'staggerMs', 'snippetsJson', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'splitRatio', 'calendlyCollapsed', 'staggerMs', 'snippetsJson', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.splitRatio is number
+        && data.splitRatio >= 0.35
+        && data.splitRatio <= 0.85
+        && data.calendlyCollapsed is bool
+        && data.staggerMs is number
+        && data.staggerMs >= 1500
+        && data.staggerMs <= 15000
+        && data.snippetsJson is string
+        && data.snippetsJson.size() >= 2
+        && data.snippetsJson.size() <= 16000
+        && data.updatedAt is timestamp;
+    }
+
+    match /rosterAccounts/{accountId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && isValidRosterAccount(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.updatedAt == request.time
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidRosterAccount(request.resource.data);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /workspacePrefs/{userId} {
+      allow get, list: if isOwner(userId);
+      allow create: if isOwner(userId)
+        && request.resource.data.ownerId == userId
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.updatedAt == request.time
+        && isValidWorkspacePrefs(request.resource.data);
+      allow update: if isOwner(userId)
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.updatedAt == request.time
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && isValidWorkspacePrefs(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    match /ulincSessions/{accountId} {
+      allow read, write: if false;
+    }
+
+    match /proxyTickets/{ticketHash} {
+      allow read, write: if false;
+    }
+  }
+}

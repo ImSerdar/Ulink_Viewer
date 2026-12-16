@@ -1,66 +1,20 @@
 {
   "name": "ulink-viewer",
-  "productName": "Ulink Viewer",
-  "version": "1.0.0",
-  "description": "Multi-account Ulinc auto-login workspace with side-by-side 2/3 Ulinc and 1/3 Calendly split view",
-  "main": "electron/main.js",
+  "version": "2.0.0",
+  "description": "Multi-account Ulinc auto-login web workspace with side-by-side 2/3 Ulinc and 1/3 Calendly split view",
+  "main": "server.js",
   "scripts": {
-    "start": "node scripts/launch-electron.js",
-    "dev": "node scripts/launch-electron.js --dev",
-    "preview:web": "node scripts/preview-server.js",
-    "test": "node --test tests/roster-and-autologin.test.js",
-    "pack": "electron-builder --dir",
-    "dist": "electron-builder",
-    "dist:mac": "electron-builder --mac",
-    "dist:win": "electron-builder --win",
-    "dist:linux": "electron-builder --linux"
+    "start": "node server.js",
+    "build": "node scripts/build-web.js",
+    "test": "node --test tests/roster-and-autologin.test.js"
   },
-  "keywords": [
-    "ulinc",
-    "calendly",
-    "multi-account",
-    "electron",
-    "workspace"
-  ],
-  "license": "MIT",
   "dependencies": {
+    "express": "^4.21.2",
+    "firebase": "^11.4.0",
+    "firebase-admin": "^13.2.0",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {
-    "electron": "^35.1.5",
-    "electron-builder": "^26.0.12"
-  },
-  "build": {
-    "appId": "com.ulinkviewer.workspace",
-    "productName": "Ulink Viewer",
-    "files": [
-      "electron/**/*",
-      "src/**/*",
-      "package.json"
-    ],
-    "mac": {
-      "category": "public.app-category.productivity",
-      "target": [
-        "dmg",
-        "zip"
-      ]
-    },
-    "win": {
-      "target": [
-        "nsis",
-        "portable"
-      ]
-    },
-    "linux": {
-      "target": [
-        "AppImage",
-        "deb"
-      ],
-      "category": "Office"
-    }
-  },
-  "allowScripts": {
-    "electron": true,
-    "electron-winstaller": true
+    "esbuild": "^0.25.1"
   }
 }

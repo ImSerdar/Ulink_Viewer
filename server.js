@@ -1,0 +1,926 @@
+'use strict';
+
+const crypto = require('crypto');
+const path = require('path');
+const express = require('express');
+const admin = require('firebase-admin');
+const { getFirestore } = require('firebase-admin/firestore');
+const firebaseConfig = require('./firebase-applet-config.json');
+
+const ULINC_ORIGIN = 'https://ulinc.co';
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+const PROXY_COOKIE_NAME = '__ulink_ticket';
+const TICKET_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+
+const adminApp = admin.apps.length
+  ? admin.app()
+  : admin.initializeApp({ projectId: firebaseConfig.projectId });
+const adminAuth = admin.auth(adminApp);
+const adminDb = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
+
+const app = express();
+
+// In-memory hot caches backed by Firestore collections (proxyTickets & ulincSessions)
+const ticketCache = new Map(); // ticketHash -> { uid, expiresAt }
+const accountOwnerCache = new Map(); // accountId -> { ownerId, account, cachedAt }
+const sessionJarCache = new Map(); // accountId -> { ownerId, jar, authenticated, lastUrl, dirtyTimer }
+
+function sha256Hex(input) {
+  return crypto.createHash('sha256').update(String(input)).digest('hex');
+}
+
+function parseCookiesHeader(cookieHeader) {
+  const out = {};
+  if (!cookieHeader) return out;
+  for (const part of String(cookieHeader).split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+function mergeSetCookies(jar, setCookieHeaders) {
+  let changed = false;
+  if (!Array.isArray(setCookieHeaders)) return changed;
+
+  for (const raw of setCookieHeaders) {
+    if (!raw) continue;
+    const segments = String(raw).split(';');
+    const first = segments[0] || '';
+    const eqIdx = first.indexOf('=');
+    if (eqIdx <= 0) continue;
+
+    const name = first.slice(0, eqIdx).trim();
+    const value = first.slice(eqIdx + 1).trim();
+    if (!name) continue;
+
+    const attrs = segments.slice(1).join(';').toLowerCase();
+    const isExpired =
+      value === 'deleted' ||
+      value === '' ||
+      /max-age\s*=\s*0\b/.test(attrs) ||
+      /max-age\s*=\s*-/.test(attrs) ||
+      /expires\s*=\s*thu,\s*01[- ]jan[- ]1970/i.test(attrs);
+
+    if (isExpired) {
+      if (Object.prototype.hasOwnProperty.call(jar, name)) {
+        delete jar[name];
+        changed = true;
+      }
+    } else if (jar[name] !== value) {
+      jar[name] = value;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function serializeCookieJar(jar) {
+  return Object.entries(jar || {})
+    .filter(([k, v]) => k && v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+function extractSetCookies(fetchRes) {
+  if (fetchRes && fetchRes.headers && typeof fetchRes.headers.getSetCookie === 'function') {
+    return fetchRes.headers.getSetCookie();
+  }
+  const single = fetchRes && fetchRes.headers ? fetchRes.headers.get('set-cookie') : null;
+  return single ? [single] : [];
+}
+
+async function verifyBearerToken(req) {
+  const authHeader = String(req.headers.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) {
+    return null;
+  }
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) return null;
+  try {
+    return await adminAuth.verifyIdToken(idToken);
+  } catch (_) {
+    return null;
+  }
+}
+
+async function resolveProxyTicketUid(req) {
+  const cookies = parseCookiesHeader(req.headers.cookie);
+  const rawTicket = cookies[PROXY_COOKIE_NAME];
+  if (!rawTicket || rawTicket.length < 32) return null;
+
+  const ticketHash = sha256Hex(rawTicket);
+  const now = Date.now();
+
+  const cached = ticketCache.get(ticketHash);
+  if (cached) {
+    if (cached.expiresAt > now) return cached.uid;
+    ticketCache.delete(ticketHash);
+  }
+
+  try {
+    const snap = await adminDb.collection('proxyTickets').doc(ticketHash).get();
+    if (!snap.exists) return null;
+    const data = snap.data();
+    if (!data || !data.uid || Number(data.expiresAt || 0) <= now) {
+      return null;
+    }
+    ticketCache.set(ticketHash, { uid: data.uid, expiresAt: data.expiresAt });
+    return data.uid;
+  } catch (err) {
+    console.error('Error verifying proxy ticket:', err.message);
+    return null;
+  }
+}
+
+async function getAuthorizedAccount(accountId, uid, bypassCache = false) {
+  if (!accountId || !uid) return null;
+  const now = Date.now();
+  const cached = accountOwnerCache.get(accountId);
+  if (!bypassCache && cached && now - cached.cachedAt < 20000) {
+    return cached.ownerId === uid ? cached.account : null;
+  }
+
+  const snap = await adminDb.collection('rosterAccounts').doc(accountId).get();
+  if (!snap.exists) {
+    accountOwnerCache.delete(accountId);
+    return null;
+  }
+  const data = snap.data();
+  if (!data || data.ownerId !== uid) {
+    return null;
+  }
+  const account = { id: snap.id, ...data };
+  accountOwnerCache.set(accountId, { ownerId: data.ownerId, account, cachedAt: now });
+  return account;
+}
+
+async function loadAccountSessionState(accountId, ownerId) {
+  let state = sessionJarCache.get(accountId);
+  if (state && state.ownerId === ownerId) {
+    return state;
+  }
+
+  let jar = {};
+  let authenticated = false;
+  let lastUrl = '/';
+
+  try {
+    const snap = await adminDb.collection('ulincSessions').doc(accountId).get();
+    if (snap.exists) {
+      const data = snap.data();
+      if (data && data.ownerId === ownerId && data.cookiesJson) {
+        jar = JSON.parse(data.cookiesJson);
+        authenticated = Boolean(data.authenticated);
+        lastUrl = data.lastUrl || '/';
+      }
+    }
+  } catch (err) {
+    console.warn('Could not read ulincSessions doc:', err.message);
+  }
+
+  state = {
+    ownerId,
+    jar,
+    authenticated,
+    lastUrl,
+    dirtyTimer: null
+  };
+  sessionJarCache.set(accountId, state);
+  return state;
+}
+
+async function persistAccountSessionNow(accountId, sessionState) {
+  if (!sessionState) return;
+  if (sessionState.dirtyTimer) {
+    clearTimeout(sessionState.dirtyTimer);
+    sessionState.dirtyTimer = null;
+  }
+  try {
+    await adminDb
+      .collection('ulincSessions')
+      .doc(accountId)
+      .set({
+        ownerId: sessionState.ownerId,
+        cookiesJson: JSON.stringify(sessionState.jar || {}),
+        authenticated: Boolean(sessionState.authenticated),
+        lastUrl: String(sessionState.lastUrl || '/').slice(0, 2000),
+        updatedAt: Date.now()
+      });
+  } catch (err) {
+    console.warn('Could not persist ulincSessions doc:', err.message);
+  }
+}
+
+function schedulePersistAccountSession(accountId, sessionState) {
+  if (!sessionState || sessionState.dirtyTimer) return;
+  sessionState.dirtyTimer = setTimeout(() => {
+    sessionState.dirtyTimer = null;
+    persistAccountSessionNow(accountId, sessionState);
+  }, 1500);
+}
+
+function extractCsrfTokenFromHtml(html) {
+  const str = String(html || '');
+  const m1 = str.match(/name=["']_token["'][^>]*value=["']([^"']+)["']/i);
+  if (m1) return m1[1];
+  const m2 = str.match(/value=["']([^"']+)["'][^>]*name=["']_token["']/i);
+  if (m2) return m2[1];
+  const meta = str.match(/name=["']csrf-token["'][^>]*content=["']([^"']+)["']/i);
+  return meta ? meta[1] : '';
+}
+
+function hasUlincLoginForm(html) {
+  const str = String(html || '');
+  return (
+    /input[^>]+name=["']password["']/i.test(str) &&
+    (/input[^>]+name=["']email["']/i.test(str) || /action=["'][^"']*\/login["']/i.test(str))
+  );
+}
+
+function extractLoginErrorFromHtml(html) {
+  const str = String(html || '');
+  const alertMatch = str.match(
+    /<div[^>]*class=["'][^"']*(?:alert-danger|alert-error|alert|help-block|invalid-feedback)[^"']*["'][^>]*>([\s\S]*?)<\/div>/i
+  );
+  if (alertMatch && alertMatch[1]) {
+    const clean = alertMatch[1]
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (clean) return clean.slice(0, 180);
+  }
+  return '';
+}
+
+function toProxyPath(accountId, upstreamUrlOrPath) {
+  const prefix = `/u/${encodeURIComponent(accountId)}/p`;
+  const raw = String(upstreamUrlOrPath || '/').trim();
+  try {
+    const parsed = new URL(raw, ULINC_ORIGIN);
+    if (parsed.origin === ULINC_ORIGIN) {
+      const p = parsed.pathname.startsWith('/') ? parsed.pathname : `/${parsed.pathname}`;
+      return `${prefix}${p}${parsed.search}${parsed.hash}`;
+    }
+    return raw;
+  } catch (_) {
+    const p = raw.startsWith('/') ? raw : `/${raw}`;
+    return `${prefix}${p}`;
+  }
+}
+
+function buildInjectedProxyShim(accountId) {
+  const prefix = `/u/${encodeURIComponent(accountId)}/p`;
+  return `<script data-ulink-proxy-shim="1">
+(function(){
+  var ACCOUNT_ID = ${JSON.stringify(accountId)};
+  var PREFIX = ${JSON.stringify(prefix)};
+  var ULINC_ORIGIN = "https://ulinc.co";
+
+  function rewriteUrl(u) {
+    if (typeof u !== "string") return u;
+    var s = u.trim();
+    if (!s || s.startsWith("data:") || s.startsWith("blob:") || s.startsWith("javascript:") || s.startsWith("#") || s.startsWith("mailto:")) return u;
+    if (s.startsWith(PREFIX + "/") || s === PREFIX) return u;
+    if (s.startsWith("https://ulinc.co/") || s.startsWith("http://ulinc.co/")) {
+      return PREFIX + s.replace(/^https?:\\/\\/ulinc\\.co/i, "");
+    }
+    if (s === "https://ulinc.co" || s === "http://ulinc.co") {
+      return PREFIX + "/";
+    }
+    if (s.startsWith("/") && !s.startsWith("//") && !s.startsWith("/u/")) {
+      return PREFIX + s;
+    }
+    return u;
+  }
+
+  var origFetch = window.fetch;
+  if (typeof origFetch === "function") {
+    window.fetch = function(input, init) {
+      if (typeof input === "string") {
+        input = rewriteUrl(input);
+      } else if (input && typeof Request !== "undefined" && input instanceof Request) {
+        var rw = rewriteUrl(input.url);
+        if (rw !== input.url) input = new Request(rw, input);
+      }
+      return origFetch.call(this, input, init);
+    };
+  }
+
+  var origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    var args = Array.prototype.slice.call(arguments);
+    if (typeof url === "string") args[1] = rewriteUrl(url);
+    return origOpen.apply(this, args);
+  };
+
+  document.addEventListener("click", function(e) {
+    var a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+    if (!a) return;
+    var rawHref = a.getAttribute("href") || "";
+    if (/^https?:\\/\\//i.test(rawHref) && !/^https?:\\/\\/([^/]+\\.)?ulinc\\.co(\\/|$)/i.test(rawHref)) {
+      a.setAttribute("target", "_blank");
+      a.setAttribute("rel", "noopener noreferrer");
+      return;
+    }
+    var rw = rewriteUrl(rawHref);
+    if (rw !== rawHref) a.setAttribute("href", rw);
+  }, true);
+
+  document.addEventListener("submit", function(e) {
+    var form = e.target;
+    if (!form || form.tagName !== "FORM") return;
+    var rawAction = form.getAttribute("action") || "";
+    if (!rawAction) return;
+    var rw = rewriteUrl(rawAction);
+    if (rw !== rawAction) form.setAttribute("action", rw);
+  }, true);
+
+  function reportNav() {
+    try {
+      var rel = window.location.pathname;
+      if (rel.startsWith(PREFIX)) rel = rel.slice(PREFIX.length) || "/";
+      var upstreamUrl = ULINC_ORIGIN + rel + window.location.search;
+      var hasLogin = Boolean(document.querySelector('input[name="password"]') && document.querySelector('input[name="email"]'));
+      window.parent.postMessage({
+        type: "ulink:nav",
+        accountId: ACCOUNT_ID,
+        upstreamUrl: upstreamUrl,
+        isLoginPage: hasLogin,
+        title: document.title || ""
+      }, window.location.origin);
+    } catch (_) {}
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", reportNav);
+  } else {
+    reportNav();
+  }
+
+  window.__ulinkSnippetsMap = window.__ulinkSnippetsMap || {};
+
+  function insertTextIntoFocused(text) {
+    var active = document.activeElement;
+    var target = (active && (active.tagName === "TEXTAREA" || (active.tagName === "INPUT" && /^(text|search|email|url)$/i.test(active.type || "text")) || active.isContentEditable) && active)
+      || document.querySelector("textarea:not([readonly]):not([disabled])")
+      || document.querySelector('[contenteditable="true"]');
+    if (!target) return false;
+    target.focus();
+    if (target.isContentEditable) {
+      if (document.execCommand) document.execCommand("insertText", false, text);
+      else target.textContent = (target.textContent || "") + text;
+      return true;
+    }
+    var start = typeof target.selectionStart === "number" ? target.selectionStart : target.value.length;
+    var end = typeof target.selectionEnd === "number" ? target.selectionEnd : target.value.length;
+    target.value = target.value.slice(0, start) + text + target.value.slice(end);
+    var pos = start + text.length;
+    if (target.setSelectionRange) target.setSelectionRange(pos, pos);
+    target.dispatchEvent(new Event("input", { bubbles: true }));
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+
+  window.addEventListener("message", function(e) {
+    if (e.origin !== window.location.origin || !e.data) return;
+    if (e.data.type === "ulink:set-snippets" && e.data.snippetsMap) {
+      window.__ulinkSnippetsMap = e.data.snippetsMap;
+    } else if (e.data.type === "ulink:insert-text" && typeof e.data.text === "string") {
+      var ok = insertTextIntoFocused(e.data.text);
+      window.parent.postMessage({ type: "ulink:insert-ack", accountId: ACCOUNT_ID, inserted: ok }, window.location.origin);
+    }
+  });
+
+  document.addEventListener("keydown", function(e) {
+    if (e.key !== " " && e.key !== "Tab") return;
+    var el = document.activeElement;
+    if (!el || (el.tagName !== "TEXTAREA" && !(el.tagName === "INPUT" && el.type === "text"))) return;
+    var pos = el.selectionStart;
+    if (typeof pos !== "number") return;
+    var before = el.value.slice(0, pos);
+    var m = before.match(/(?:^|\\s)(\\/[a-zA-Z0-9_-]{2,20})$/);
+    if (!m) return;
+    var repl = (window.__ulinkSnippetsMap || {})[m[1].toLowerCase()];
+    if (!repl) return;
+    e.preventDefault();
+    var start = pos - m[1].length;
+    el.value = el.value.slice(0, start) + repl + (e.key === " " ? " " : "") + el.value.slice(pos);
+    var nextPos = start + repl.length + (e.key === " " ? 1 : 0);
+    el.setSelectionRange(nextPos, nextPos);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }, true);
+})();
+</script>`;
+}
+
+function rewriteHtmlForAccount(html, accountId) {
+  const prefix = `/u/${encodeURIComponent(accountId)}/p`;
+  let out = String(html || '');
+
+  // Rewrite explicit ulinc.co URLs
+  out = out.replace(/https?:\/\/ulinc\.co(?=\/)/gi, prefix);
+  out = out.replace(/(["'])https?:\/\/ulinc\.co\1/gi, `$1${prefix}/$1`);
+
+  // Rewrite root-relative HTML attributes (skipping protocol-relative // and already-rewritten /u/)
+  out = out.replace(
+    /\b(href|src|action|data-url|data-src|poster)=(["'])\/(?!\/|u\/)/gi,
+    `$1=$2${prefix}/`
+  );
+
+  // Inject client-side fetch/XHR/navigation/snippet shim at top of <head>
+  const shim = buildInjectedProxyShim(accountId);
+  if (/<head[^>]*>/i.test(out)) {
+    out = out.replace(/<head[^>]*>/i, (match) => `${match}${shim}`);
+  } else {
+    out = shim + out;
+  }
+
+  return out;
+}
+
+function rewriteCssForAccount(css, accountId) {
+  const prefix = `/u/${encodeURIComponent(accountId)}/p`;
+  return String(css || '')
+    .replace(/https?:\/\/ulinc\.co(?=\/)/gi, prefix)
+    .replace(/url\(\s*(["']?)\/(?!\/|u\/)/gi, `url($1${prefix}/`);
+}
+
+// =========================================================================
+// API Routes (JSON body parser scoped only to /api so /u/* streams raw body)
+// =========================================================================
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.post('/api/proxy-session', express.json({ limit: '64kb' }), async (req, res) => {
+  const decoded = await verifyBearerToken(req);
+  if (!decoded) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const rawTicket = crypto.randomBytes(32).toString('hex');
+  const ticketHash = sha256Hex(rawTicket);
+  const now = Date.now();
+  const expiresAt = now + TICKET_TTL_MS;
+
+  ticketCache.set(ticketHash, { uid: decoded.uid, expiresAt });
+  await adminDb.collection('proxyTickets').doc(ticketHash).set({
+    uid: decoded.uid,
+    createdAt: now,
+    expiresAt
+  });
+
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const cookieParts = [
+    `${PROXY_COOKIE_NAME}=${rawTicket}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${Math.floor(TICKET_TTL_MS / 1000)}`
+  ];
+  if (isHttps) cookieParts.push('Secure');
+
+  res.setHeader('Set-Cookie', cookieParts.join('; '));
+  return res.json({ ok: true });
+});
+
+app.post('/api/proxy-logout', async (req, res) => {
+  const cookies = parseCookiesHeader(req.headers.cookie);
+  const rawTicket = cookies[PROXY_COOKIE_NAME];
+  if (rawTicket) {
+    const ticketHash = sha256Hex(rawTicket);
+    ticketCache.delete(ticketHash);
+    await adminDb.collection('proxyTickets').doc(ticketHash).delete().catch(() => {});
+  }
+  res.setHeader(
+    'Set-Cookie',
+    `${PROXY_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+  );
+  return res.json({ ok: true });
+});
+
+app.post('/api/ulinc/:accountId/clear-session', express.json({ limit: '32kb' }), async (req, res) => {
+  const decoded = await verifyBearerToken(req);
+  if (!decoded) return res.status(401).json({ error: 'Unauthorized' });
+
+  const { accountId } = req.params;
+  const account = await getAuthorizedAccount(accountId, decoded.uid, true);
+  if (!account) return res.status(404).json({ error: 'Account not found' });
+
+  sessionJarCache.delete(accountId);
+  await adminDb.collection('ulincSessions').doc(accountId).delete().catch(() => {});
+  return res.json({ ok: true });
+});
+
+app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), async (req, res) => {
+  const decoded = await verifyBearerToken(req);
+  if (!decoded) return res.status(401).json({ error: 'Unauthorized' });
+
+  const { accountId } = req.params;
+  const forceReset = Boolean(req.body && req.body.forceReset);
+
+  const account = await getAuthorizedAccount(accountId, decoded.uid, true);
+  if (!account) {
+    return res.status(404).json({ state: 'error', error: 'Roster account not found.' });
+  }
+
+  if (!account.email || !account.code) {
+    return res.json({
+      state: 'missing_credentials',
+      error: !account.email ? 'Missing Ulinc email address.' : 'Missing Ulinc login code (password).'
+    });
+  }
+
+  if (forceReset) {
+    sessionJarCache.delete(accountId);
+    await adminDb.collection('ulincSessions').doc(accountId).delete().catch(() => {});
+  }
+
+  const sessionState = await loadAccountSessionState(accountId, decoded.uid);
+
+  try {
+    // 1. Fast-pass check if cached cookie jar is already authenticated on ulinc.co
+    if (!forceReset && Object.keys(sessionState.jar).length > 0) {
+      const checkUrl = `${ULINC_ORIGIN}${sessionState.lastUrl && sessionState.lastUrl !== '/login' ? sessionState.lastUrl : '/'}`;
+      const checkRes = await fetch(checkUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          Cookie: serializeCookieJar(sessionState.jar)
+        }
+      });
+
+      if (checkRes.status === 429) {
+        const retrySec = Number(checkRes.headers.get('retry-after')) || 18;
+        return res.json({ state: 'rate_limited', retryAfterSec: retrySec });
+      }
+
+      mergeSetCookies(sessionState.jar, extractSetCookies(checkRes));
+
+      if (checkRes.status === 200) {
+        const checkHtml = await checkRes.text();
+        if (!hasUlincLoginForm(checkHtml)) {
+          sessionState.authenticated = true;
+          await persistAccountSessionNow(accountId, sessionState);
+          const entryPath = sessionState.lastUrl && sessionState.lastUrl !== '/login' ? sessionState.lastUrl : '/';
+          return res.json({
+            state: 'authenticated',
+            cached: true,
+            upstreamUrl: `${ULINC_ORIGIN}${entryPath}`,
+            entryUrl: toProxyPath(accountId, entryPath)
+          });
+        }
+      } else if (checkRes.status >= 300 && checkRes.status < 400) {
+        const loc = checkRes.headers.get('location') || '';
+        const parsedLoc = new URL(loc, ULINC_ORIGIN);
+        if (!parsedLoc.pathname.startsWith('/login')) {
+          sessionState.authenticated = true;
+          sessionState.lastUrl = `${parsedLoc.pathname}${parsedLoc.search}`;
+          await persistAccountSessionNow(accountId, sessionState);
+          return res.json({
+            state: 'authenticated',
+            cached: true,
+            upstreamUrl: parsedLoc.toString(),
+            entryUrl: toProxyPath(accountId, sessionState.lastUrl)
+          });
+        }
+      }
+    }
+
+    // 2. Fetch GET /login to obtain fresh Laravel session cookie + CSRF _token
+    const loginGetRes = await fetch(`${ULINC_ORIGIN}/login`, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        Cookie: serializeCookieJar(sessionState.jar)
+      }
+    });
+
+    if (loginGetRes.status === 429) {
+      const retrySec = Number(loginGetRes.headers.get('retry-after')) || 18;
+      return res.json({ state: 'rate_limited', retryAfterSec: retrySec });
+    }
+
+    mergeSetCookies(sessionState.jar, extractSetCookies(loginGetRes));
+
+    // If GET /login itself redirected away from /login (remember_web cookie kicked in)
+    if (loginGetRes.status >= 300 && loginGetRes.status < 400) {
+      const loc = loginGetRes.headers.get('location') || '/';
+      const parsedLoc = new URL(loc, ULINC_ORIGIN);
+      if (!parsedLoc.pathname.startsWith('/login')) {
+        sessionState.authenticated = true;
+        sessionState.lastUrl = `${parsedLoc.pathname}${parsedLoc.search}`;
+        await persistAccountSessionNow(accountId, sessionState);
+        return res.json({
+          state: 'authenticated',
+          cached: true,
+          upstreamUrl: parsedLoc.toString(),
+          entryUrl: toProxyPath(accountId, sessionState.lastUrl)
+        });
+      }
+    }
+
+    const loginHtml = await loginGetRes.text();
+    const csrfToken = extractCsrfTokenFromHtml(loginHtml);
+
+    // 3. Submit POST https://ulinc.co/login with _token + email + password + sign=1 + remember=1
+    const formParams = new URLSearchParams();
+    if (csrfToken) formParams.set('_token', csrfToken);
+    formParams.set('email', String(account.email).trim());
+    formParams.set('password', String(account.code));
+    formParams.set('sign', '1');
+    formParams.set('remember', '1');
+
+    const postHeaders = {
+      'User-Agent': BROWSER_UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: ULINC_ORIGIN,
+      Referer: `${ULINC_ORIGIN}/login`,
+      Cookie: serializeCookieJar(sessionState.jar)
+    };
+    if (sessionState.jar['XSRF-TOKEN']) {
+      try {
+        postHeaders['X-XSRF-TOKEN'] = decodeURIComponent(sessionState.jar['XSRF-TOKEN']);
+      } catch (_) {
+        // ignore malformed cookie encoding
+      }
+    }
+
+    const postRes = await fetch(`${ULINC_ORIGIN}/login`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: postHeaders,
+      body: formParams.toString()
+    });
+
+    mergeSetCookies(sessionState.jar, extractSetCookies(postRes));
+
+    if (postRes.status === 429) {
+      await persistAccountSessionNow(accountId, sessionState);
+      const retrySec = Number(postRes.headers.get('retry-after')) || 18;
+      return res.json({ state: 'rate_limited', retryAfterSec: retrySec });
+    }
+
+    if (postRes.status >= 300 && postRes.status < 400) {
+      const loc = postRes.headers.get('location') || '/';
+      const parsedLoc = new URL(loc, ULINC_ORIGIN);
+
+      if (parsedLoc.pathname === '/login' || parsedLoc.pathname.startsWith('/login/')) {
+        // Follow back to /login once to read validation error banner
+        let errBanner = '';
+        const errRes = await fetch(parsedLoc.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Cookie: serializeCookieJar(sessionState.jar)
+          }
+        });
+        mergeSetCookies(sessionState.jar, extractSetCookies(errRes));
+        if (errRes.status === 200) {
+          errBanner = extractLoginErrorFromHtml(await errRes.text());
+        }
+
+        sessionState.authenticated = false;
+        await persistAccountSessionNow(accountId, sessionState);
+        return res.json({
+          state: 'invalid_credentials',
+          error: errBanner || 'Ulinc rejected this Email / Code combination.',
+          upstreamUrl: `${ULINC_ORIGIN}/login`,
+          entryUrl: toProxyPath(accountId, '/login')
+        });
+      }
+
+      sessionState.authenticated = true;
+      sessionState.lastUrl = `${parsedLoc.pathname}${parsedLoc.search}`;
+      await persistAccountSessionNow(accountId, sessionState);
+      return res.json({
+        state: 'authenticated',
+        cached: false,
+        upstreamUrl: parsedLoc.toString(),
+        entryUrl: toProxyPath(accountId, sessionState.lastUrl)
+      });
+    }
+
+    const postBody = await postRes.text();
+    if (!hasUlincLoginForm(postBody) && postRes.status === 200) {
+      sessionState.authenticated = true;
+      sessionState.lastUrl = '/';
+      await persistAccountSessionNow(accountId, sessionState);
+      return res.json({
+        state: 'authenticated',
+        cached: false,
+        upstreamUrl: `${ULINC_ORIGIN}/`,
+        entryUrl: toProxyPath(accountId, '/')
+      });
+    }
+
+    sessionState.authenticated = false;
+    await persistAccountSessionNow(accountId, sessionState);
+    return res.json({
+      state: 'invalid_credentials',
+      error: extractLoginErrorFromHtml(postBody) || 'Could not sign into Ulinc — please check Email & Code.',
+      upstreamUrl: `${ULINC_ORIGIN}/login`,
+      entryUrl: toProxyPath(accountId, '/login')
+    });
+  } catch (err) {
+    console.error(`Auto-login error for ${accountId}:`, err);
+    return res.status(502).json({
+      state: 'error',
+      error: `Failed reaching ulinc.co: ${err.message}`
+    });
+  }
+});
+
+// =========================================================================
+// Scoped Per-Account Ulinc Reverse Proxy (/u/:accountId/p/*)
+// =========================================================================
+
+function readRawRequestBody(req) {
+  return new Promise((resolve, reject) => {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      return resolve(undefined);
+    }
+    const chunks = [];
+    let size = 0;
+    const MAX_BYTES = 15 * 1024 * 1024;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BYTES) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(chunks.length > 0 ? Buffer.concat(chunks) : undefined));
+    req.on('error', reject);
+  });
+}
+
+async function handleUlincProxyRequest(req, res, accountId, upstreamPathWithQuery) {
+  const uid = await resolveProxyTicketUid(req);
+  if (!uid) {
+    return res
+      .status(401)
+      .send('Session expired. Please sign in with Google in the Ulink Viewer header and reload.');
+  }
+
+  const account = await getAuthorizedAccount(accountId, uid, false);
+  if (!account) {
+    return res.status(403).send('Forbidden: you do not have access to this Ulinc account.');
+  }
+
+  const sessionState = await loadAccountSessionState(accountId, uid);
+  const cleanRel = upstreamPathWithQuery.startsWith('/')
+    ? upstreamPathWithQuery
+    : `/${upstreamPathWithQuery}`;
+  const targetUrl = `${ULINC_ORIGIN}${cleanRel}`;
+
+  try {
+    const rawBody = await readRawRequestBody(req);
+
+    const upstreamHeaders = {
+      'User-Agent': BROWSER_UA,
+      Accept: req.headers.accept || '*/*',
+      'Accept-Language': req.headers['accept-language'] || 'en-US,en;q=0.9',
+      Origin: ULINC_ORIGIN,
+      Referer: `${ULINC_ORIGIN}${cleanRel}`
+    };
+
+    const cookieStr = serializeCookieJar(sessionState.jar);
+    if (cookieStr) upstreamHeaders.Cookie = cookieStr;
+    if (req.headers['content-type']) upstreamHeaders['Content-Type'] = req.headers['content-type'];
+    if (req.headers['x-requested-with']) {
+      upstreamHeaders['X-Requested-With'] = req.headers['x-requested-with'];
+    }
+    if (req.headers['x-csrf-token']) {
+      upstreamHeaders['X-CSRF-TOKEN'] = req.headers['x-csrf-token'];
+    }
+    if (sessionState.jar['XSRF-TOKEN']) {
+      try {
+        upstreamHeaders['X-XSRF-TOKEN'] = decodeURIComponent(sessionState.jar['XSRF-TOKEN']);
+      } catch (_) {
+        // ignore
+      }
+    }
+
+    const upstreamRes = await fetch(targetUrl, {
+      method: req.method,
+      redirect: 'manual',
+      headers: upstreamHeaders,
+      body: rawBody
+    });
+
+    const cookiesChanged = mergeSetCookies(sessionState.jar, extractSetCookies(upstreamRes));
+
+    // Track last visited HTML page path (excluding assets)
+    const contentType = String(upstreamRes.headers.get('content-type') || '');
+    if (
+      req.method === 'GET' &&
+      upstreamRes.status === 200 &&
+      contentType.includes('text/html') &&
+      !cleanRel.startsWith('/login')
+    ) {
+      sessionState.lastUrl = cleanRel;
+      schedulePersistAccountSession(accountId, sessionState);
+    } else if (cookiesChanged) {
+      schedulePersistAccountSession(accountId, sessionState);
+    }
+
+    // Rewrite redirects to stay inside /u/:accountId/p/...
+    if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
+      const loc = upstreamRes.headers.get('location');
+      if (loc) {
+        res.status(upstreamRes.status);
+        res.setHeader('Location', toProxyPath(accountId, loc));
+        res.setHeader('Cache-Control', 'no-store');
+        return res.end();
+      }
+    }
+
+    const blockedHeaders = new Set([
+      'content-encoding',
+      'content-length',
+      'transfer-encoding',
+      'connection',
+      'keep-alive',
+      'set-cookie',
+      'x-frame-options',
+      'content-security-policy',
+      'content-security-policy-report-only',
+      'strict-transport-security'
+    ]);
+
+    upstreamRes.headers.forEach((val, key) => {
+      if (!blockedHeaders.has(key.toLowerCase())) {
+        res.setHeader(key, val);
+      }
+    });
+    res.setHeader('Cache-Control', contentType.includes('text/html') ? 'no-store' : 'private, max-age=120');
+    res.status(upstreamRes.status);
+
+    if (contentType.includes('text/html')) {
+      const html = await upstreamRes.text();
+      return res.send(rewriteHtmlForAccount(html, accountId));
+    }
+
+    if (contentType.includes('text/css')) {
+      const css = await upstreamRes.text();
+      return res.send(rewriteCssForAccount(css, accountId));
+    }
+
+    const buf = Buffer.from(await upstreamRes.arrayBuffer());
+    return res.send(buf);
+  } catch (err) {
+    console.error(`Proxy error on ${targetUrl}:`, err.message);
+    return res.status(502).send(`Upstream error contacting ulinc.co: ${err.message}`);
+  }
+}
+
+app.all('/u/:accountId/p*', (req, res) => {
+  const { accountId } = req.params;
+  const mountPrefix = `/u/${req.params.accountId}/p`;
+  const rawOriginal = req.originalUrl || req.url || '/';
+  const idx = rawOriginal.indexOf('/p');
+  const tail = idx !== -1 ? rawOriginal.slice(mountPrefix.length) || '/' : '/';
+  handleUlincProxyRequest(req, res, accountId, tail);
+});
+
+// Static Frontend Assets (built into ./public)
+const publicDir = path.join(__dirname, 'public');
+app.use(express.static(publicDir, { index: 'index.html' }));
+
+// Fallback Referer-based asset router for any dynamically created root-relative Ulinc asset
+app.use((req, res, next) => {
+  const referer = String(req.headers.referer || '');
+  const match = referer.match(/\/u\/([^/?#]+)\/p(?:\/|$)/);
+  if (match && !req.path.startsWith('/api/') && !req.path.startsWith('/u/')) {
+    const accountId = decodeURIComponent(match[1]);
+    return handleUlincProxyRequest(req, res, accountId, req.originalUrl || req.url);
+  }
+  next();
+});
+
+// SPA fallback
+app.get('*', (_req, res) => {
+  res.sendFile(path.join(publicDir, 'index.html'));
+});
+
+const PORT = Number(process.env.PORT) || 8080;
+const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+
+app.listen(PORT, HOST, () => {
+  console.log(`Ulink Viewer web server running at http://localhost:${PORT}`);
+});

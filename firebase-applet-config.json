@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyBODwO2TthmL8feMyvP00NkUrtDpWrqTZU",
+  "appId": "1:681174468990:web:d0d39b3ec3be9bdffe0b2f",
+  "authDomain": "scaleadvisor.firebaseapp.com",
+  "messagingSenderId": "681174468990",
+  "projectId": "scaleadvisor",
+  "projectNumber": "681174468990",
+  "storageBucket": "scaleadvisor.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "ulink-viewer-db"
+}

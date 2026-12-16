@@ -1,0 +1,15 @@
+.git/
+.gitignore
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+*.pyc
+.next/cache/
+node_modules/.cache/
+.cache/
+electron/
+scripts/launch-electron.js
+Start-Ulink-Viewer.bat
+tests/
