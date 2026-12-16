@@ -31,12 +31,32 @@
     const isLoginPath = pathname === '/login' || pathname.startsWith('/login/');
     const hasLoginForm = Boolean(emailInput && passwordInput);
 
+    // Detect Laravel / Nginx "429 | Too Many Requests" rate-limit error screen
+    const titleText = String(doc.title || '').trim();
+    const bodySample =
+      doc.body && typeof doc.body.textContent === 'string'
+        ? doc.body.textContent.trim().replace(/\s+/g, ' ').slice(0, 240)
+        : '';
+    const isRateLimited =
+      /\b429\b/.test(titleText) ||
+      /too many requests/i.test(titleText) ||
+      (!hasLoginForm && /\b429\b.*too many requests/i.test(bodySample)) ||
+      (!hasLoginForm && /^too many requests$/i.test(bodySample));
+
+    if (isRateLimited) {
+      return {
+        state: 'rate_limited',
+        url: href,
+        error: 'Ulinc rate limit (429 Too Many Requests) — auto-retrying after cooldown…'
+      };
+    }
+
     // Not on login page and no login form -> user is authenticated inside Ulinc
     if (!isLoginPath && !hasLoginForm) {
       return {
         state: 'authenticated',
         url: href,
-        title: doc.title || ''
+        title: titleText
       };
     }
 

@@ -195,4 +195,19 @@ test('Ulinc auto-login fills email + password, preserves CSRF _token, clicks sub
     { email: 'sarah@agency.io', code: 'Secret123!', shouldSubmit: false }
   );
   assert.equal(authed.state, 'authenticated');
+
+  // Laravel 429 | Too Many Requests rate-limit screen -> reports rate_limited for auto-cooldown retry
+  const rateLimitedDoc = {
+    title: 'Too Many Requests',
+    body: { textContent: '429 | Too Many Requests' },
+    querySelector() {
+      return null;
+    }
+  };
+  const throttled = UlincAutoLogin.inspectAndLoginInDom(
+    rateLimitedDoc,
+    { pathname: '/login', href: 'https://ulinc.co/login' },
+    { email: 'sarah@agency.io', code: 'Secret123!', shouldSubmit: false }
+  );
+  assert.equal(throttled.state, 'rate_limited');
 });

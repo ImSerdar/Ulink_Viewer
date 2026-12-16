@@ -108,7 +108,7 @@ function saveRosterToDisk(accounts) {
 const DEFAULT_SETTINGS = {
   splitRatio: 0.6667,
   calendlyCollapsed: false,
-  staggerMs: 650,
+  staggerMs: 3200,
   extensionPath: '',
   snippets: [
     {
@@ -139,9 +139,14 @@ function loadSettingsFromDisk() {
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const staggerMs =
+      typeof parsed.staggerMs === 'number' && parsed.staggerMs >= 1500
+        ? parsed.staggerMs
+        : DEFAULT_SETTINGS.staggerMs;
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      staggerMs,
       snippets:
         Array.isArray(parsed.snippets) && parsed.snippets.length > 0
           ? parsed.snippets

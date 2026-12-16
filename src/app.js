@@ -69,7 +69,7 @@
       const defaults = {
         splitRatio: DEFAULT_SPLIT_RATIO,
         calendlyCollapsed: false,
-        staggerMs: 650,
+        staggerMs: 3200,
         extensionPath: '',
         snippets: [
           {
@@ -87,7 +87,11 @@
         ]
       };
       if (isElectron) {
-        return { ...defaults, ...(await window.electronAPI.loadSettings()) };
+        const loaded = { ...defaults, ...(await window.electronAPI.loadSettings()) };
+        if (typeof loaded.staggerMs !== 'number' || loaded.staggerMs < 1500) {
+          loaded.staggerMs = 3200;
+        }
+        return loaded;
       }
       try {
         const raw = localStorage.getItem('ulink_viewer_settings_v1');
@@ -123,14 +127,16 @@
     revealedRows: new Set(),
 
     // Active mounted tabs keyed by account.id
-    // tab = { id, status: 'queued'|'working'|'ready'|'error', statusText, currentUrl, errorMsg, loginAttempts, started, prospect: { name, email }, ulincSlot, ulincView, calSlot, calView }
     tabs: new Map(),
     tabOrder: [],
     activeTabId: null,
 
-    // Staggered login queue
+    // Staggered anti-429 login queue
     loginQueue: [],
     queueTimer: null,
+    queueSafetyTimer: null,
+    queueInFlightId: null,
+    rateLimitCooldownUntil: 0,
     paletteHighlightIdx: 0
   };
 
@@ -743,6 +749,106 @@
     }
   }
 
+  function clearTabRetryTimers(tab) {
+    if (!tab) return;
+    if (tab.retryTimer) {
+      clearTimeout(tab.retryTimer);
+      tab.retryTimer = null;
+    }
+    if (tab.countdownInterval) {
+      clearInterval(tab.countdownInterval);
+      tab.countdownInterval = null;
+    }
+  }
+
+  function scheduleQueueAdvance(delayMs) {
+    clearTimeout(state.queueTimer);
+    clearTimeout(state.queueSafetyTimer);
+    if (state.loginQueue.length === 0) return;
+
+    const cooldownRemaining = Math.max(0, state.rateLimitCooldownUntil - Date.now());
+    const effectiveDelay = Math.max(delayMs, cooldownRemaining);
+    state.queueTimer = setTimeout(pumpLoginQueue, effectiveDelay);
+  }
+
+  function finishQueueInFlight(accountId, wasCachedSession) {
+    if (state.queueInFlightId === accountId) {
+      state.queueInFlightId = null;
+      clearTimeout(state.queueSafetyTimer);
+      const baseStagger = (state.settings && state.settings.staggerMs) || 3200;
+      // Already-authenticated cookie sessions didn't send POST /login, so advance much faster
+      scheduleQueueAdvance(wasCachedSession ? 550 : baseStagger);
+    }
+  }
+
+  function scheduleRateLimitRetry(accountId) {
+    const tab = state.tabs.get(accountId);
+    if (!tab) return;
+
+    clearTabRetryTimers(tab);
+    tab.rateLimitRetries = (tab.rateLimitRetries || 0) + 1;
+
+    if (tab.rateLimitRetries > 5) {
+      tab.status = 'error';
+      tab.statusText = '429 Rate Limit';
+      tab.errorMsg = 'Ulinc rate-limited this IP (429 Too Many Requests). Wait ~30s and click Auto-Login.';
+      finishQueueInFlight(accountId, false);
+      renderTabStrip();
+      if (state.activeTabId === accountId) updateActivePaneToolbar();
+      return;
+    }
+
+    // Backoff schedule (seconds) + stagger offset if multiple tabs hit 429 together
+    const backoffTable = [15, 25, 38, 52, 65];
+    const baseSec = backoffTable[Math.min(tab.rateLimitRetries - 1, backoffTable.length - 1)];
+
+    let activeCooldownTabs = 0;
+    for (const t of state.tabs.values()) {
+      if (t.retryTimer) activeCooldownTabs++;
+    }
+    const totalSec = baseSec + activeCooldownTabs * 3;
+    let remainingSec = totalSec;
+
+    // Pause global login queue until this 429 window clears
+    state.rateLimitCooldownUntil = Math.max(
+      state.rateLimitCooldownUntil,
+      Date.now() + (totalSec + 2) * 1000
+    );
+    if (state.queueInFlightId === accountId) {
+      state.queueInFlightId = null;
+      clearTimeout(state.queueSafetyTimer);
+    }
+    scheduleQueueAdvance((totalSec + 3) * 1000);
+
+    // Reset loginAttempts so when /login reloads after cooldown, it fills & submits automatically
+    tab.loginAttempts = 0;
+    tab.status = 'working';
+    tab.statusText = `429 retry in ${remainingSec}s…`;
+    tab.errorMsg = '';
+
+    renderTabStrip();
+    if (state.activeTabId === accountId) updateActivePaneToolbar();
+
+    tab.countdownInterval = setInterval(() => {
+      remainingSec = Math.max(1, remainingSec - 1);
+      tab.statusText = `429 retry in ${remainingSec}s…`;
+      renderTabStrip();
+      if (state.activeTabId === accountId) updateActivePaneToolbar();
+    }, 1000);
+
+    tab.retryTimer = setTimeout(() => {
+      clearTabRetryTimers(tab);
+      tab.loginAttempts = 0;
+      tab.status = 'working';
+      tab.statusText = 'Signing in…';
+      renderTabStrip();
+      if (state.activeTabId === accountId) updateActivePaneToolbar();
+      if (isElectron && tab.ulincView) {
+        tab.ulincView.loadURL(ULINC_LOGIN_URL);
+      }
+    }, totalSec * 1000);
+  }
+
   async function startTabSession(accountId) {
     const acct = getAccountById(accountId);
     const tab = state.tabs.get(accountId);
@@ -751,11 +857,23 @@
     tab.started = true;
     tab.status = 'working';
     tab.statusText = 'Signing in…';
+    state.queueInFlightId = accountId;
+
+    // Safety fallback so a slow network tab never stalls the rest of the queue forever
+    clearTimeout(state.queueSafetyTimer);
+    state.queueSafetyTimer = setTimeout(() => {
+      if (state.queueInFlightId === accountId) {
+        finishQueueInFlight(accountId, false);
+      }
+    }, 6500);
+
     renderTabStrip();
     if (state.activeTabId === accountId) updateActivePaneToolbar();
 
-    // Mount 1/3 Calendly auto-open immediately
-    createCalendlySlotContent(acct, tab);
+    if (!tab.calMounted) {
+      tab.calMounted = true;
+      createCalendlySlotContent(acct, tab);
+    }
 
     const partition = RosterUtils.getPartitionName(acct);
 
@@ -782,10 +900,18 @@
         }
       };
 
-      wv.addEventListener('did-navigate', (e) => syncUrl(e.url));
+      wv.addEventListener('did-navigate', (e) => {
+        syncUrl(e.url);
+        if (e.httpResponseCode === 429) {
+          scheduleRateLimitRetry(accountId);
+        }
+      });
       wv.addEventListener('did-navigate-in-page', (e) => syncUrl(e.url));
 
       wv.addEventListener('dom-ready', async () => {
+        // If already waiting on a 429 retry timer, wait for cooldown reload
+        if (tab.retryTimer) return;
+
         const latestAcct = getAccountById(accountId) || acct;
         syncUrl(wv.getURL());
 
@@ -798,10 +924,20 @@
           });
           const res = await wv.executeJavaScript(script, true);
 
+          if (res && res.state === 'rate_limited') {
+            scheduleRateLimitRetry(accountId);
+            return;
+          }
+
           if (res && res.state === 'authenticated') {
+            const wasCachedSession = tab.loginAttempts === 0;
+            clearTabRetryTimers(tab);
+            tab.rateLimitRetries = 0;
             tab.status = 'ready';
             tab.statusText = 'Signed in';
             tab.errorMsg = '';
+            finishQueueInFlight(accountId, wasCachedSession);
+
             // Install per-tab slash-shortcut expander (/cal, /fu, etc.) inside Ulinc
             const snipScript = UlincAutoLogin.buildSlashExpanderScript(
               buildSnippetsMapForAccount(latestAcct, tab)
@@ -815,6 +951,7 @@
             tab.status = 'error';
             tab.statusText = 'Check login';
             tab.errorMsg = res.error || 'Could not auto-sign into Ulinc. Verify Email and Code.';
+            finishQueueInFlight(accountId, false);
           }
         } catch (err) {
           console.warn('Auto-login script warning:', err);
@@ -831,6 +968,7 @@
         tab.status = 'error';
         tab.statusText = 'Load error';
         tab.errorMsg = `Network error loading Ulinc (${e.errorDescription || e.errorCode})`;
+        finishQueueInFlight(accountId, false);
         renderTabStrip();
         if (state.activeTabId === accountId) updateActivePaneToolbar();
       });
@@ -847,11 +985,12 @@
           tab.statusText = 'Signed in';
           tab.currentUrl = 'https://ulinc.co/dashboard';
         }
+        finishQueueInFlight(accountId, true);
         renderBrowserPreviewUlincCard(acct, tab);
         renderTabStrip();
         if (state.viewMode === 'roster') renderRosterTable();
         if (state.activeTabId === accountId) updateActivePaneToolbar();
-      }, 550);
+      }, 450);
     }
   }
 
@@ -895,15 +1034,19 @@
 
   function pumpLoginQueue() {
     clearTimeout(state.queueTimer);
+    if (state.queueInFlightId) return;
+
+    const cooldownRemaining = state.rateLimitCooldownUntil - Date.now();
+    if (cooldownRemaining > 50) {
+      state.queueTimer = setTimeout(pumpLoginQueue, cooldownRemaining);
+      return;
+    }
+
     while (state.loginQueue.length > 0) {
       const nextId = state.loginQueue.shift();
       const tab = state.tabs.get(nextId);
       if (tab && !tab.started) {
         startTabSession(nextId);
-        const delay = (state.settings && state.settings.staggerMs) || 650;
-        if (state.loginQueue.length > 0) {
-          state.queueTimer = setTimeout(pumpLoginQueue, delay);
-        }
         return;
       }
     }
@@ -931,7 +1074,11 @@
       currentUrl: ULINC_LOGIN_URL,
       errorMsg: '',
       loginAttempts: 0,
+      rateLimitRetries: 0,
+      retryTimer: null,
+      countdownInterval: null,
       started: false,
+      calMounted: false,
       prospect: { name: '', email: '' },
       ulincSlot,
       ulincView: null,
@@ -954,10 +1101,24 @@
       tab.calSlot.classList.toggle('is-active', active);
     }
 
-    // If user clicks a queued tab directly, start its login immediately without waiting for stagger queue!
     const activeTab = state.tabs.get(accountId);
+    const acct = getAccountById(accountId);
+
+    // Mount Calendly 1/3 pane immediately on focus even if Ulinc is still in 429 cooldown
+    if (activeTab && acct && !activeTab.calMounted) {
+      activeTab.calMounted = true;
+      createCalendlySlotContent(acct, activeTab);
+    }
+
+    // If user clicks a queued tab directly (and we aren't inside a 429 cooldown), promote & start it
     if (activeTab && !activeTab.started) {
-      startTabSession(accountId);
+      const qIdx = state.loginQueue.indexOf(accountId);
+      if (qIdx !== -1) state.loginQueue.splice(qIdx, 1);
+      if (Date.now() >= state.rateLimitCooldownUntil) {
+        startTabSession(accountId);
+      } else {
+        state.loginQueue.unshift(accountId);
+      }
     }
 
     renderTabStrip();
@@ -973,6 +1134,12 @@
   function closeTab(accountId) {
     const tab = state.tabs.get(accountId);
     if (!tab) return;
+
+    clearTabRetryTimers(tab);
+    if (state.queueInFlightId === accountId) {
+      state.queueInFlightId = null;
+      scheduleQueueAdvance(300);
+    }
 
     tab.ulincSlot.remove();
     tab.calSlot.remove();
@@ -1021,17 +1188,16 @@
 
     selectTab(targetFocus);
 
-    // Queue remaining tabs with gentle stagger so ulinc.co doesn't rate-limit bulk sign-ins
+    // Queue remaining tabs sequentially so ulinc.co doesn't rate-limit bulk sign-ins (429)
     for (const id of newlyQueued) {
       if (id !== targetFocus && !state.loginQueue.includes(id)) {
         state.loginQueue.push(id);
       }
     }
 
-    if (state.loginQueue.length > 0) {
-      const delay = (state.settings && state.settings.staggerMs) || 650;
-      clearTimeout(state.queueTimer);
-      state.queueTimer = setTimeout(pumpLoginQueue, delay);
+    if (state.loginQueue.length > 0 && !state.queueInFlightId) {
+      const delay = (state.settings && state.settings.staggerMs) || 3200;
+      scheduleQueueAdvance(delay);
     }
   }
 
@@ -1040,11 +1206,14 @@
     const tab = state.tabs.get(accountId);
     if (!acct || !tab) return;
 
+    clearTabRetryTimers(tab);
+
     if (clearCookies && isElectron) {
       await window.electronAPI.clearPartition(RosterUtils.getPartitionName(acct));
     }
 
     tab.loginAttempts = 0;
+    tab.rateLimitRetries = 0;
     tab.errorMsg = '';
     tab.status = 'working';
     tab.statusText = 'Signing in…';
