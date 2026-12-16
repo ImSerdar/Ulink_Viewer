@@ -95,22 +95,53 @@ function downloadWithSystemCurl(url, destPath) {
 }
 
 async function extractZipArchive(zipPath, targetDir) {
-  fs.rmSync(targetDir, { recursive: true, force: true });
+  fs.rmSync(targetDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   fs.mkdirSync(targetDir, { recursive: true });
 
-  try {
-    const extract = require('extract-zip');
-    await extract(zipPath, { dir: targetDir });
+  if (process.platform === 'win32') {
+    const winTar = 'C:\\Windows\\System32\\tar.exe';
+    if (fs.existsSync(winTar)) {
+      execFileSync(winTar, ['-xf', zipPath, '-C', targetDir], { stdio: 'inherit' });
+      return;
+    }
+    const psExe = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+    const escapedZip = zipPath.replace(/'/g, "''");
+    const escapedDest = targetDir.replace(/'/g, "''");
+    execFileSync(
+      psExe,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Expand-Archive -LiteralPath '${escapedZip}' -DestinationPath '${escapedDest}' -Force`
+      ],
+      { stdio: 'inherit' }
+    );
     return;
-  } catch (err) {
-    console.warn(`[Ulink Viewer] extract-zip fallback (${err.message}), trying system tar...`);
   }
 
-  const tarCmd =
-    process.platform === 'win32' && fs.existsSync('C:\\Windows\\System32\\tar.exe')
-      ? 'C:\\Windows\\System32\\tar.exe'
-      : 'tar';
-  execFileSync(tarCmd, ['-xf', zipPath, '-C', targetDir], { stdio: 'inherit' });
+  if (process.platform === 'darwin') {
+    execFileSync('/usr/bin/ditto', ['-x', '-k', zipPath, targetDir], { stdio: 'inherit' });
+    return;
+  }
+
+  // Linux / Unix: try unzip, then python3 zipfile, then bsdtar
+  try {
+    execFileSync('unzip', ['-q', '-o', zipPath, '-d', targetDir], { stdio: 'inherit' });
+    return;
+  } catch (_) {
+    // fallback to python3 zipfile
+  }
+
+  try {
+    execFileSync('python3', ['-m', 'zipfile', '-e', zipPath, targetDir], { stdio: 'inherit' });
+    return;
+  } catch (_) {
+    // fallback to extract-zip
+  }
+
+  const extract = require('extract-zip');
+  await extract(zipPath, { dir: targetDir });
 }
 
 async function ensureElectronBinary() {

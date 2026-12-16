@@ -264,6 +264,7 @@ function createMainWindow() {
     minHeight: 660,
     title: 'Ulink Viewer',
     backgroundColor: '#f6f7f9',
+    autoHideMenuBar: true,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: process.platform === 'darwin' ? { x: 14, y: 14 } : undefined,
     webPreferences: {
