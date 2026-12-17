@@ -831,24 +831,45 @@ async function handleUlincProxyRequest(req, res, accountId, upstreamPathWithQuer
   try {
     const rawBody = await readRawRequestBody(req);
 
+    // Rewrite browser Referer (/u/:accountId/p/...) back to the real upstream Ulinc page URL
+    let upstreamReferer = `${ULINC_ORIGIN}${sessionState.lastUrl || '/'}`;
+    if (req.headers.referer) {
+      try {
+        const refUrl = new URL(req.headers.referer);
+        const mountPrefix = `/u/${encodeURIComponent(accountId)}/p`;
+        if (refUrl.pathname.startsWith(mountPrefix)) {
+          const refRel = refUrl.pathname.slice(mountPrefix.length) || '/';
+          upstreamReferer = `${ULINC_ORIGIN}${refRel}${refUrl.search}`;
+        }
+      } catch (_) {}
+    }
+
     const upstreamHeaders = {
       'User-Agent': BROWSER_UA,
       Accept: req.headers.accept || '*/*',
       'Accept-Language': req.headers['accept-language'] || 'en-US,en;q=0.9',
       Origin: ULINC_ORIGIN,
-      Referer: `${ULINC_ORIGIN}${cleanRel}`
+      Referer: upstreamReferer
     };
+
+    // Forward custom X-* headers (critical for Laravel Livewire's X-Livewire, X-CSRF-TOKEN, X-Requested-With, etc.)
+    for (const [hKey, hVal] of Object.entries(req.headers)) {
+      const lower = hKey.toLowerCase();
+      if (
+        lower.startsWith('x-') &&
+        !lower.startsWith('x-forwarded-') &&
+        !lower.startsWith('x-cloud-') &&
+        !lower.startsWith('x-goog-') &&
+        hVal !== undefined
+      ) {
+        upstreamHeaders[hKey] = Array.isArray(hVal) ? hVal.join(', ') : String(hVal);
+      }
+    }
 
     const cookieStr = serializeCookieJar(sessionState.jar);
     if (cookieStr) upstreamHeaders.Cookie = cookieStr;
     if (req.headers['content-type']) upstreamHeaders['Content-Type'] = req.headers['content-type'];
-    if (req.headers['x-requested-with']) {
-      upstreamHeaders['X-Requested-With'] = req.headers['x-requested-with'];
-    }
-    if (req.headers['x-csrf-token']) {
-      upstreamHeaders['X-CSRF-TOKEN'] = req.headers['x-csrf-token'];
-    }
-    if (sessionState.jar['XSRF-TOKEN']) {
+    if (sessionState.jar['XSRF-TOKEN'] && !upstreamHeaders['x-xsrf-token'] && !upstreamHeaders['X-XSRF-TOKEN']) {
       try {
         upstreamHeaders['X-XSRF-TOKEN'] = decodeURIComponent(sessionState.jar['XSRF-TOKEN']);
       } catch (_) {}
