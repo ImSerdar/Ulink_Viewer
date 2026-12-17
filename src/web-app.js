@@ -10,6 +10,7 @@ import {
   onAuthStateChanged,
   collection,
   doc,
+  getDoc,
   query,
   where,
   onSnapshot,
@@ -20,6 +21,7 @@ import {
   serverTimestamp
 } from './firebase-client';
 
+const ADMIN_EMAIL = 'serdaralkan95@gmail.com';
 const ULINC_LOGIN_URL = 'https://ulinc.co/login';
 const DEFAULT_SPLIT_RATIO = 0.6667;
 const isMac = /Mac|iPod|iPhone|iPad/i.test(navigator.platform || '');
@@ -73,11 +75,20 @@ const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 
 const state = {
   user: null,
+  isAdmin: false,
+  isApproved: false,
   proxyReady: false,
-  unsubRoster: null,
-  unsubPrefs: null,
 
+  unsubOwnedRoster: null,
+  unsubSharedRoster: null,
+  unsubPrefs: null,
+  unsubTeam: null,
+
+  ownedMap: new Map(),
+  sharedMap: new Map(),
   roster: [],
+  teamMembers: [],
+
   settings: {
     splitRatio: DEFAULT_SPLIT_RATIO,
     calendlyCollapsed: false,
@@ -86,6 +97,7 @@ const state = {
   },
 
   viewMode: 'roster',
+  scopeFilter: 'ALL', // 'ALL' | 'TEAM' | 'PERSONAL'
   rosterSearch: '',
   activeTagFilter: 'ALL',
   showAllCodes: false,
@@ -103,6 +115,19 @@ const state = {
 };
 
 const dom = {
+  loginGate: document.getElementById('login-gate'),
+  loginLoadingState: document.getElementById('login-loading-state'),
+  loginSigninState: document.getElementById('login-signin-state'),
+  loginRestrictedState: document.getElementById('login-restricted-state'),
+  btnLoginGoogle: document.getElementById('btn-login-google'),
+  loginPopupFallback: document.getElementById('login-popup-fallback'),
+  loginPopupFallbackText: document.getElementById('login-popup-fallback-text'),
+  loginOpenStandalone: document.getElementById('login-open-standalone'),
+  restrictedEmailLabel: document.getElementById('restricted-email-label'),
+  btnRecheckAccess: document.getElementById('btn-recheck-access'),
+  btnRestrictedSignout: document.getElementById('btn-restricted-signout'),
+
+  appShell: document.getElementById('app-shell'),
   btnToggleRoster: document.getElementById('btn-toggle-roster'),
   rosterCountPill: document.getElementById('roster-count-pill'),
   tabStrip: document.getElementById('account-tab-strip'),
@@ -112,16 +137,16 @@ const dom = {
   kbdJumpHint: document.getElementById('kbd-jump-hint'),
   btnOpenPalette: document.getElementById('btn-open-palette'),
   btnOpenSnippets: document.getElementById('btn-open-snippets'),
+  btnOpenTeam: document.getElementById('btn-open-team'),
+  teamCountPill: document.getElementById('team-count-pill'),
 
-  btnGoogleSignin: document.getElementById('btn-google-signin'),
   authUserPill: document.getElementById('auth-user-pill'),
+  authRoleTag: document.getElementById('auth-role-tag'),
   authUserEmail: document.getElementById('auth-user-email'),
   btnGoogleSignout: document.getElementById('btn-google-signout'),
-  authFallbackBanner: document.getElementById('auth-fallback-banner'),
-  authFallbackMsg: document.getElementById('auth-fallback-msg'),
-  authOpenStandaloneLink: document.getElementById('auth-open-standalone-link'),
 
   rosterLayer: document.getElementById('roster-layer'),
+  importVisibilitySelect: document.getElementById('import-visibility-select'),
   btnDownloadTemplate: document.getElementById('btn-download-template'),
   btnAddRow: document.getElementById('btn-add-row'),
   btnLaunchTabs: document.getElementById('btn-launch-tabs'),
@@ -133,6 +158,10 @@ const dom = {
   btnParsePaste: document.getElementById('btn-parse-paste'),
   btnLoadDemo: document.getElementById('btn-load-demo'),
 
+  scopeFilterGroup: document.getElementById('scope-filter-group'),
+  countScopeAll: document.getElementById('count-scope-all'),
+  countScopeTeam: document.getElementById('count-scope-team'),
+  countScopePersonal: document.getElementById('count-scope-personal'),
   rosterSearchInput: document.getElementById('roster-search-input'),
   tagFilterGroup: document.getElementById('tag-filter-group'),
   btnRevealAllCodes: document.getElementById('btn-reveal-all-codes'),
@@ -192,6 +221,14 @@ const dom = {
   newUserCode: document.getElementById('new-user-code'),
   newUserCalendar: document.getElementById('new-user-calendar'),
   newUserTag: document.getElementById('new-user-tag'),
+  newUserShared: document.getElementById('new-user-shared'),
+
+  teamModal: document.getElementById('team-modal'),
+  btnCloseTeam: document.getElementById('btn-close-team'),
+  teamAddForm: document.getElementById('team-add-form'),
+  teamEmailInput: document.getElementById('team-email-input'),
+  teamLabelInput: document.getElementById('team-label-input'),
+  teamMemberList: document.getElementById('team-member-list'),
 
   snippetsModal: document.getElementById('snippets-modal'),
   btnCloseSnippets: document.getElementById('btn-close-snippets'),
@@ -205,15 +242,14 @@ if (isMac) {
   dom.kbdJumpHint.textContent = '⌘K';
 }
 
-// Embedded iframe check for "Open in Browser to Sign In" fallback
 const standaloneHref = (() => {
   const u = new URL(window.location.href);
   if (u.hostname === '127.0.0.1') u.hostname = 'localhost';
   return u.toString();
 })();
-dom.authOpenStandaloneLink.href = standaloneHref;
+dom.loginOpenStandalone.href = standaloneHref;
 if (window.self !== window.top) {
-  dom.authFallbackBanner.hidden = false;
+  dom.loginPopupFallback.hidden = false;
 }
 
 // =========================================================================
@@ -244,6 +280,10 @@ function getAccountById(id) {
   return state.roster.find((a) => a.id === id) || null;
 }
 
+function shouldImportAsShared() {
+  return dom.importVisibilitySelect.value !== 'personal';
+}
+
 function sanitizeAccountPayload(raw, ownerId) {
   const email = String(raw.email || '').trim().slice(0, 320);
   if (!EMAIL_REGEX.test(email)) {
@@ -252,12 +292,13 @@ function sanitizeAccountPayload(raw, ownerId) {
 
   let name = String(raw.name || '').trim().slice(0, 160);
   if (!name) {
-    name = email
-      .split('@')[0]
-      .replace(/[._-]+/g, ' ')
-      .replace(/\b\w/g, (c) => c.toUpperCase())
-      .trim()
-      .slice(0, 160) || 'Account';
+    name =
+      email
+        .split('@')[0]
+        .replace(/[._-]+/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+        .trim()
+        .slice(0, 160) || 'Account';
   }
 
   const code = String(raw.code ?? '').slice(0, 256);
@@ -268,11 +309,13 @@ function sanitizeAccountPayload(raw, ownerId) {
 
   const tag = String(raw.tag || '').trim().slice(0, 80);
   const active = raw.active !== false;
+  const isShared = Boolean(raw.isShared);
 
   return {
     valid: true,
     docData: {
       ownerId,
+      isShared,
       name,
       email,
       code,
@@ -284,8 +327,42 @@ function sanitizeAccountPayload(raw, ownerId) {
 }
 
 // =========================================================================
-// Authentication & Proxy Session Cookie Sync
+// Login Gate, Allowlist Verification & Proxy Session
 // =========================================================================
+
+function setLoginGateScreen(screenName) {
+  if (screenName === 'authenticated') {
+    dom.loginGate.hidden = true;
+    dom.appShell.hidden = false;
+    return;
+  }
+
+  dom.appShell.hidden = true;
+  dom.loginGate.hidden = false;
+  dom.loginLoadingState.hidden = screenName !== 'loading';
+  dom.loginSigninState.hidden = screenName !== 'signin';
+  dom.loginRestrictedState.hidden = screenName !== 'restricted';
+}
+
+async function checkUserAllowlistApproval(user) {
+  if (!user || !user.email || !user.emailVerified) {
+    return { approved: false, isAdmin: false };
+  }
+  const emailLower = user.email.trim().toLowerCase();
+  if (emailLower === ADMIN_EMAIL) {
+    return { approved: true, isAdmin: true };
+  }
+
+  try {
+    const memberSnap = await getDoc(doc(db, 'allowedMembers', emailLower));
+    return { approved: memberSnap.exists(), isAdmin: false };
+  } catch (err) {
+    if (String(err && err.message).includes('Missing or insufficient permissions')) {
+      handleFirestoreError(err, OperationType.GET, `allowedMembers/${emailLower}`);
+    }
+    return { approved: false, isAdmin: false };
+  }
+}
 
 async function syncBackendProxyTicket(user) {
   if (!user) {
@@ -313,19 +390,10 @@ async function syncBackendProxyTicket(user) {
   }
 }
 
-async function ensureSignedIn() {
-  if (auth.currentUser) {
-    if (!state.proxyReady) {
-      await syncBackendProxyTicket(auth.currentUser);
-    }
-    return auth.currentUser;
-  }
-
+async function handleGoogleLoginClick() {
   try {
-    const cred = await signInWithGooglePopup();
-    dom.authFallbackBanner.hidden = window.self === window.top;
-    await syncBackendProxyTicket(cred.user);
-    return cred.user;
+    await signInWithGooglePopup();
+    dom.loginPopupFallback.hidden = window.self === window.top;
   } catch (err) {
     const code = String((err && err.code) || '');
     if (
@@ -334,67 +402,115 @@ async function ensureSignedIn() {
       code === 'auth/cancelled-popup-request' ||
       code === 'auth/unauthorized-domain'
     ) {
-      dom.authFallbackBanner.hidden = false;
+      dom.loginPopupFallback.hidden = false;
       if (code === 'auth/unauthorized-domain') {
-        dom.authFallbackMsg.textContent =
-          'Sign-in domain authorization is still propagating (~60s). Open in a browser tab or reload shortly:';
+        dom.loginPopupFallbackText.textContent =
+          'Sign-in domain authorization is finishing propagation (~60s). Open in a full browser tab or try again shortly:';
       }
     }
-    showToast(`Sign-in required to save accounts (${code || err.message})`, 'error');
-    return null;
+    if (code && code !== 'auth/popup-closed-by-user') {
+      showToast(`Sign-in error: ${code}`, 'error');
+    }
   }
 }
 
 function cleanupSubscriptions() {
-  if (state.unsubRoster) {
-    state.unsubRoster();
-    state.unsubRoster = null;
+  if (state.unsubOwnedRoster) {
+    state.unsubOwnedRoster();
+    state.unsubOwnedRoster = null;
+  }
+  if (state.unsubSharedRoster) {
+    state.unsubSharedRoster();
+    state.unsubSharedRoster = null;
   }
   if (state.unsubPrefs) {
     state.unsubPrefs();
     state.unsubPrefs = null;
   }
+  if (state.unsubTeam) {
+    state.unsubTeam();
+    state.unsubTeam = null;
+  }
+  state.ownedMap.clear();
+  state.sharedMap.clear();
 }
 
-function attachAuthenticatedListeners(user) {
+function rebuildMergedRoster() {
+  const merged = new Map();
+  for (const [id, item] of state.sharedMap.entries()) {
+    merged.set(id, item);
+  }
+  for (const [id, item] of state.ownedMap.entries()) {
+    merged.set(id, item);
+  }
+  const items = Array.from(merged.values());
+  items.sort((a, b) => a.createdAtMs - b.createdAtMs || a.name.localeCompare(b.name));
+  state.roster = items;
+
+  if (state.viewMode === 'roster') {
+    renderRosterTable();
+  } else {
+    updateRosterCounters();
+  }
+  renderTabStrip();
+}
+
+function mapRosterDocSnap(docSnap) {
+  const d = docSnap.data();
+  return {
+    id: docSnap.id,
+    ownerId: d.ownerId || '',
+    isShared: Boolean(d.isShared),
+    name: d.name || '',
+    email: d.email || '',
+    code: d.code || '',
+    calendar: d.calendar || '',
+    tag: d.tag || '',
+    active: d.active !== false,
+    createdAtMs: d.createdAt && typeof d.createdAt.toMillis === 'function' ? d.createdAt.toMillis() : 0
+  };
+}
+
+function attachAuthenticatedListeners(user, isAdmin) {
   cleanupSubscriptions();
 
-  const rosterQ = query(collection(db, 'rosterAccounts'), where('ownerId', '==', user.uid));
-  state.unsubRoster = onSnapshot(
-    rosterQ,
+  // 1. Owned accounts query (includes personal private + any team accounts created by this user)
+  const ownedQ = query(collection(db, 'rosterAccounts'), where('ownerId', '==', user.uid));
+  state.unsubOwnedRoster = onSnapshot(
+    ownedQ,
     (snapshot) => {
-      const items = [];
+      state.ownedMap.clear();
       snapshot.forEach((docSnap) => {
-        const d = docSnap.data();
-        items.push({
-          id: docSnap.id,
-          name: d.name || '',
-          email: d.email || '',
-          code: d.code || '',
-          calendar: d.calendar || '',
-          tag: d.tag || '',
-          active: d.active !== false,
-          createdAtMs: d.createdAt && typeof d.createdAt.toMillis === 'function' ? d.createdAt.toMillis() : 0
-        });
+        state.ownedMap.set(docSnap.id, mapRosterDocSnap(docSnap));
       });
-      items.sort((a, b) => a.createdAtMs - b.createdAtMs || a.name.localeCompare(b.name));
-      state.roster = items;
-      if (state.viewMode === 'roster') {
-        renderRosterTable();
-      } else {
-        updateRosterCounters();
-      }
-      renderTabStrip();
+      rebuildMergedRoster();
     },
     (err) => {
       if (String(err && err.message).includes('Missing or insufficient permissions')) {
         handleFirestoreError(err, OperationType.LIST, 'rosterAccounts');
-      } else {
-        console.error('Roster listener error:', err);
       }
     }
   );
 
+  // 2. Team shared accounts query (shared across all approved team members)
+  const sharedQ = query(collection(db, 'rosterAccounts'), where('isShared', '==', true));
+  state.unsubSharedRoster = onSnapshot(
+    sharedQ,
+    (snapshot) => {
+      state.sharedMap.clear();
+      snapshot.forEach((docSnap) => {
+        state.sharedMap.set(docSnap.id, mapRosterDocSnap(docSnap));
+      });
+      rebuildMergedRoster();
+    },
+    (err) => {
+      if (String(err && err.message).includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.LIST, 'rosterAccounts');
+      }
+    }
+  );
+
+  // 3. Per-user workspace preferences
   const prefsRef = doc(db, 'workspacePrefs', user.uid);
   state.unsubPrefs = onSnapshot(
     prefsRef,
@@ -406,9 +522,7 @@ function attachAuthenticatedListeners(user) {
         try {
           const arr = JSON.parse(d.snippetsJson);
           if (Array.isArray(arr) && arr.length > 0) parsedSnippets = arr;
-        } catch (_) {
-          // keep defaults
-        }
+        } catch (_) {}
       }
       state.settings = {
         splitRatio: typeof d.splitRatio === 'number' ? d.splitRatio : DEFAULT_SPLIT_RATIO,
@@ -425,11 +539,38 @@ function attachAuthenticatedListeners(user) {
       }
     }
   );
+
+  // 4. Admin-only listener for approved team allowlist
+  if (isAdmin) {
+    state.unsubTeam = onSnapshot(
+      collection(db, 'allowedMembers'),
+      (snapshot) => {
+        const list = [];
+        snapshot.forEach((docSnap) => {
+          const d = docSnap.data();
+          list.push({
+            email: d.email || docSnap.id,
+            label: d.label || ''
+          });
+        });
+        list.sort((a, b) => a.email.localeCompare(b.email));
+        state.teamMembers = list;
+        // +1 includes the permanent workspace admin
+        dom.teamCountPill.textContent = String(list.length + 1);
+        if (!dom.teamModal.hidden) renderTeamModal();
+      },
+      (err) => {
+        if (String(err && err.message).includes('Missing or insufficient permissions')) {
+          handleFirestoreError(err, OperationType.LIST, 'allowedMembers');
+        }
+      }
+    );
+  }
 }
 
 let prefsSaveTimer = null;
 function scheduleSaveSettings() {
-  if (!auth.currentUser) return;
+  if (!state.user || !state.isApproved) return;
   clearTimeout(prefsSaveTimer);
   prefsSaveTimer = setTimeout(async () => {
     const u = auth.currentUser;
@@ -453,21 +594,26 @@ function scheduleSaveSettings() {
 }
 
 // =========================================================================
-// Firestore Roster Mutations
+// Firestore Roster & Team Allowlist Mutations
 // =========================================================================
 
-async function upsertAccountsBatch(incomingAccounts, sourceLabel) {
+async function upsertAccountsBatch(incomingAccounts, sourceLabel, explicitIsShared) {
   if (!Array.isArray(incomingAccounts) || incomingAccounts.length === 0) {
     showToast(`No valid user rows found in ${sourceLabel}. Expected Name, Email, Code, Calendar.`, 'error');
     return;
   }
 
-  const user = await ensureSignedIn();
-  if (!user) return;
+  const user = auth.currentUser;
+  if (!user || !state.isApproved) return;
 
+  const targetShared = typeof explicitIsShared === 'boolean' ? explicitIsShared : shouldImportAsShared();
+
+  // Match duplicates within the same scope (or owned by user)
   const existingByEmail = new Map();
   for (const acct of state.roster) {
-    existingByEmail.set(acct.email.trim().toLowerCase(), acct);
+    if (acct.isShared === targetShared) {
+      existingByEmail.set(acct.email.trim().toLowerCase(), acct);
+    }
   }
 
   const batch = writeBatch(db);
@@ -479,31 +625,32 @@ async function upsertAccountsBatch(incomingAccounts, sourceLabel) {
     const emailKey = String(raw.email || '').trim().toLowerCase();
     const existing = emailKey ? existingByEmail.get(emailKey) : null;
 
-    const mergedRaw = existing
-      ? {
-          name: raw.name || existing.name,
-          email: raw.email || existing.email,
-          code: raw.code !== '' ? raw.code : existing.code,
-          calendar: raw.calendar !== '' ? raw.calendar : existing.calendar,
-          tag: raw.tag || existing.tag || '',
-          active: true
-        }
-      : raw;
-
-    const check = sanitizeAccountPayload(mergedRaw, user.uid);
-    if (!check.valid) {
-      skippedInvalid++;
-      continue;
-    }
-
     if (existing) {
-      const ref = doc(db, 'rosterAccounts', existing.id);
-      batch.update(ref, {
+      const mergedRaw = {
+        name: raw.name || existing.name,
+        email: raw.email || existing.email,
+        code: raw.code !== '' ? raw.code : existing.code,
+        calendar: raw.calendar !== '' ? raw.calendar : existing.calendar,
+        tag: raw.tag || existing.tag || '',
+        active: true,
+        isShared: existing.isShared
+      };
+      const check = sanitizeAccountPayload(mergedRaw, existing.ownerId);
+      if (!check.valid) {
+        skippedInvalid++;
+        continue;
+      }
+      batch.update(doc(db, 'rosterAccounts', existing.id), {
         ...check.docData,
         updatedAt: serverTimestamp()
       });
       updated++;
     } else {
+      const check = sanitizeAccountPayload({ ...raw, isShared: targetShared }, user.uid);
+      if (!check.valid) {
+        skippedInvalid++;
+        continue;
+      }
       const ref = doc(collection(db, 'rosterAccounts'));
       batch.set(ref, {
         ...check.docData,
@@ -521,11 +668,11 @@ async function upsertAccountsBatch(incomingAccounts, sourceLabel) {
 
   try {
     await batch.commit();
+    const scopeLabel = targetShared ? 'Team Shared' : 'My Personal';
     const parts = [];
     if (added > 0) parts.push(`${added} added`);
     if (updated > 0) parts.push(`${updated} updated`);
-    if (skippedInvalid > 0) parts.push(`${skippedInvalid} skipped`);
-    showToast(`Saved roster (${parts.join(', ')})`, 'success');
+    showToast(`Saved to ${scopeLabel} (${parts.join(', ')})`, 'success');
   } catch (err) {
     if (String(err && err.message).includes('Missing or insufficient permissions')) {
       handleFirestoreError(err, OperationType.WRITE, 'rosterAccounts');
@@ -536,13 +683,14 @@ async function upsertAccountsBatch(incomingAccounts, sourceLabel) {
 }
 
 async function updateAccountFields(accountId, partialUpdates) {
-  const user = await ensureSignedIn();
-  if (!user) return;
+  const user = auth.currentUser;
+  if (!user || !state.isApproved) return;
   const current = getAccountById(accountId);
   if (!current) return;
 
   const candidate = { ...current, ...partialUpdates };
-  const check = sanitizeAccountPayload(candidate, user.uid);
+  // Preserve immutable ownerId from existing document
+  const check = sanitizeAccountPayload(candidate, current.ownerId);
   if (!check.valid) {
     showToast(check.reason, 'error');
     renderRosterTable();
@@ -564,7 +712,17 @@ async function updateAccountFields(accountId, partialUpdates) {
 }
 
 async function deleteAccountDoc(accountId) {
-  if (!auth.currentUser) return;
+  const user = auth.currentUser;
+  if (!user || !state.isApproved) return;
+  const acct = getAccountById(accountId);
+  if (!acct) return;
+
+  const canDelete = acct.ownerId === user.uid || (state.isAdmin && acct.isShared);
+  if (!canDelete) {
+    showToast('Only the creator or workspace admin can delete a shared team account.', 'error');
+    return;
+  }
+
   closeTab(accountId);
   try {
     await deleteDoc(doc(db, 'rosterAccounts', accountId));
@@ -576,7 +734,7 @@ async function deleteAccountDoc(accountId) {
 }
 
 // =========================================================================
-// Roster View & Excel/CSV/Paste Importer
+// Roster View & Scope Filtering (Both Team Shared + Personal Private)
 // =========================================================================
 
 function setViewMode(mode) {
@@ -591,9 +749,21 @@ function setViewMode(mode) {
   }
 }
 
+function isPersonalAccount(acct) {
+  return !acct.isShared && state.user && acct.ownerId === state.user.uid;
+}
+
+function getScopeFilteredRoster() {
+  return state.roster.filter((acct) => {
+    if (state.scopeFilter === 'TEAM') return acct.isShared === true;
+    if (state.scopeFilter === 'PERSONAL') return isPersonalAccount(acct);
+    return true;
+  });
+}
+
 function getFilteredRoster() {
   const q = state.rosterSearch.trim().toLowerCase();
-  return state.roster.filter((acct) => {
+  return getScopeFilteredRoster().filter((acct) => {
     if (state.activeTagFilter !== 'ALL' && (acct.tag || '') !== state.activeTagFilter) {
       return false;
     }
@@ -608,7 +778,9 @@ function getFilteredRoster() {
 }
 
 function renderTagChips() {
-  const tags = Array.from(new Set(state.roster.map((a) => String(a.tag || '').trim()).filter(Boolean))).sort();
+  const tags = Array.from(
+    new Set(getScopeFilteredRoster().map((a) => String(a.tag || '').trim()).filter(Boolean))
+  ).sort();
   if (tags.length === 0) {
     dom.tagFilterGroup.innerHTML = '';
     if (state.activeTagFilter !== 'ALL') state.activeTagFilter = 'ALL';
@@ -624,31 +796,39 @@ function renderTagChips() {
 }
 
 function updateRosterCounters() {
-  const total = state.roster.length;
-  const selected = state.roster.filter((a) => a.active !== false).length;
+  const totalAll = state.roster.length;
+  const totalTeam = state.roster.filter((a) => a.isShared).length;
+  const totalPersonal = state.roster.filter((a) => isPersonalAccount(a)).length;
 
-  dom.rosterCountPill.textContent = String(total);
+  dom.countScopeAll.textContent = String(totalAll);
+  dom.countScopeTeam.textContent = String(totalTeam);
+  dom.countScopePersonal.textContent = String(totalPersonal);
+  dom.rosterCountPill.textContent = String(totalAll);
+
+  const scopeList = getScopeFilteredRoster();
+  const selectedInScope = scopeList.filter((a) => a.active !== false).length;
+
   dom.launchBtnLabel.textContent =
-    state.tabOrder.length > 0 ? `Launch / Sync Tabs (${selected})` : `Launch Workspace Tabs (${selected})`;
-  dom.btnLaunchTabs.disabled = selected === 0;
-  dom.rosterSummaryText.textContent = state.user
-    ? `${total} account${total === 1 ? '' : 's'} saved (${selected} selected to open)`
-    : 'Sign in with Google to load or save your roster';
+    state.tabOrder.length > 0
+      ? `Launch / Sync Tabs (${selectedInScope})`
+      : `Launch Workspace Tabs (${selectedInScope})`;
+  dom.btnLaunchTabs.disabled = selectedInScope === 0;
+  dom.rosterSummaryText.textContent = `${totalTeam} Team Shared · ${totalPersonal} My Personal (${selectedInScope} selected in current view)`;
 
   const filtered = getFilteredRoster();
   const allChecked = filtered.length > 0 && filtered.every((a) => a.active !== false);
   dom.checkboxSelectAll.checked = allChecked;
   dom.checkboxSelectAll.indeterminate = !allChecked && filtered.some((a) => a.active !== false);
 
-  if (total === 0) {
+  if (scopeList.length === 0) {
     dom.rosterTable.style.display = 'none';
     dom.emptyRosterState.style.display = 'block';
-    dom.emptyStateHeading.textContent = state.user
-      ? 'Your roster is empty'
-      : 'No user accounts loaded yet';
-    dom.emptyStateDesc.innerHTML = state.user
-      ? 'Drop your <strong>Excel (.xlsx)</strong> or <strong>CSV</strong> sheet above, paste cells from Google Sheets/Excel, or add an account manually.'
-      : 'Drop your <strong>Excel (.xlsx)</strong> or <strong>CSV</strong> sheet above or paste rows from Google Sheets/Excel — you\'ll be prompted to sign in with Google to save your roster.';
+    dom.emptyStateHeading.textContent =
+      state.scopeFilter === 'PERSONAL'
+        ? 'No private accounts in My Personal yet'
+        : state.scopeFilter === 'TEAM'
+          ? 'No accounts in Team Shared yet'
+          : 'No user accounts loaded yet';
   } else {
     dom.rosterTable.style.display = 'table';
     dom.emptyRosterState.style.display = 'none';
@@ -669,11 +849,18 @@ function getTabBadgeMarkup(accountId) {
 function renderRosterTable() {
   renderTagChips();
   const filtered = getFilteredRoster();
+  const myUid = state.user ? state.user.uid : '';
 
   dom.rosterTbody.innerHTML = filtered
     .map((acct) => {
       const isRevealed = state.showAllCodes || state.revealedRows.has(acct.id);
       const inactiveClass = acct.active === false ? 'is-inactive' : '';
+      const canToggleVisibility = acct.ownerId === myUid || (state.isAdmin && acct.isShared);
+      const canDelete = acct.ownerId === myUid || (state.isAdmin && acct.isShared);
+
+      const visButton = acct.isShared
+        ? `<button type="button" class="visibility-pill is-team btn-toggle-visibility" ${canToggleVisibility ? '' : 'disabled'} title="${canToggleVisibility ? 'Shared with approved team — click to make Private' : 'Shared with approved team'}">Team</button>`
+        : `<button type="button" class="visibility-pill is-private btn-toggle-visibility" ${canToggleVisibility ? '' : 'disabled'} title="Visible only to you — click to share with Team">Private</button>`;
 
       return `
         <tr data-id="${escapeHtml(acct.id)}" class="${inactiveClass}">
@@ -739,6 +926,9 @@ function renderRosterTable() {
               placeholder="Pod A"
             />
           </td>
+          <td>
+            ${visButton}
+          </td>
           <td class="row-status-cell">
             ${getTabBadgeMarkup(acct.id)}
           </td>
@@ -757,13 +947,11 @@ function renderRosterTable() {
             >
               ↺
             </button>
-            <button
-              type="button"
-              class="icon-action-btn danger btn-delete-row"
-              title="Remove user from roster"
-            >
-              ✕
-            </button>
+            ${
+              canDelete
+                ? `<button type="button" class="icon-action-btn danger btn-delete-row" title="Remove user from roster">✕</button>`
+                : ''
+            }
           </td>
         </tr>
       `;
@@ -795,6 +983,40 @@ async function handleFileObject(file) {
     console.error('Spreadsheet import error:', err);
     showToast(`Could not read ${fileName}: ${err.message}`, 'error');
   }
+}
+
+// =========================================================================
+// Admin Team Allowlist Modal
+// =========================================================================
+
+function renderTeamModal() {
+  const adminRow = `
+    <div class="team-member-item">
+      <div>
+        <span class="team-member-email">${escapeHtml(ADMIN_EMAIL)}</span>
+        <span class="team-member-note">Workspace Owner</span>
+      </div>
+      <span class="auth-role-tag">Admin</span>
+    </div>
+  `;
+
+  const memberRows = state.teamMembers
+    .map(
+      (m) => `
+      <div class="team-member-item" data-member-email="${escapeHtml(m.email)}">
+        <div>
+          <span class="team-member-email">${escapeHtml(m.email)}</span>
+          ${m.label ? `<span class="team-member-note">${escapeHtml(m.label)}</span>` : ''}
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost btn-revoke-member" style="color: var(--status-error);">
+          Revoke
+        </button>
+      </div>
+    `
+    )
+    .join('');
+
+  dom.teamMemberList.innerHTML = adminRow + memberRows;
 }
 
 // =========================================================================
@@ -837,9 +1059,7 @@ function sendSnippetsToTabFrame(acct, tab) {
       },
       window.location.origin
     );
-  } catch (_) {
-    // ignore before frame ready
-  }
+  } catch (_) {}
 }
 
 function broadcastSnippetsToOpenFrames() {
@@ -1125,8 +1345,11 @@ async function startTabSession(accountId, forceReset = false) {
   const tab = state.tabs.get(accountId);
   if (!acct || !tab || (tab.started && !forceReset)) return;
 
-  const user = await ensureSignedIn();
-  if (!user) return;
+  const user = auth.currentUser;
+  if (!user || !state.isApproved) return;
+  if (!state.proxyReady) {
+    await syncBackendProxyTicket(user);
+  }
 
   tab.started = true;
   tab.status = 'working';
@@ -1331,15 +1554,14 @@ function closeTab(accountId) {
 }
 
 async function launchSelectedTabs(focusAccountId) {
-  const user = await ensureSignedIn();
-  if (!user) return;
+  if (!auth.currentUser || !state.isApproved) return;
 
   const toLaunch = focusAccountId
     ? state.roster.filter((a) => a.id === focusAccountId)
-    : state.roster.filter((a) => a.active !== false);
+    : getScopeFilteredRoster().filter((a) => a.active !== false);
 
   if (toLaunch.length === 0) {
-    showToast('Select at least one user account to launch.', 'error');
+    showToast('Select at least one user account in the current view to launch.', 'error');
     return;
   }
 
@@ -1463,6 +1685,7 @@ function renderPaletteResults() {
   dom.paletteResultsList.innerHTML = matches
     .map((acct, idx) => {
       const highlighted = idx === state.paletteHighlightIdx ? 'is-highlighted' : '';
+      const scopeTag = acct.isShared ? 'Team' : 'Private';
       return `
         <div class="palette-item ${highlighted}" data-acct-id="${escapeHtml(acct.id)}">
           <div class="palette-item-main">
@@ -1470,6 +1693,7 @@ function renderPaletteResults() {
             <span class="palette-item-email">${escapeHtml(acct.email)}</span>
           </div>
           <div style="display: flex; align-items: center; gap: 6px;">
+            <span class="kbd-hint">${scopeTag}</span>
             ${acct.tag ? `<span class="kbd-hint">${escapeHtml(acct.tag)}</span>` : ''}
             ${getTabBadgeMarkup(acct.id)}
           </div>
@@ -1569,12 +1793,46 @@ function downloadBrowserCsv(csvContent, fileName) {
   URL.revokeObjectURL(url);
 }
 
+async function evaluateCurrentAuthUser(user) {
+  state.user = user || null;
+  if (!user) {
+    cleanupSubscriptions();
+    for (const id of [...state.tabOrder]) closeTab(id);
+    state.isAdmin = false;
+    state.isApproved = false;
+    state.proxyReady = false;
+    state.roster = [];
+    setLoginGateScreen('signin');
+    return;
+  }
+
+  setLoginGateScreen('loading');
+  const { approved, isAdmin } = await checkUserAllowlistApproval(user);
+  state.isAdmin = isAdmin;
+  state.isApproved = approved;
+
+  if (!approved) {
+    cleanupSubscriptions();
+    await syncBackendProxyTicket(null);
+    dom.restrictedEmailLabel.textContent = user.email || 'your Google account';
+    setLoginGateScreen('restricted');
+    return;
+  }
+
+  dom.authUserEmail.textContent = user.email || user.displayName || 'Signed in';
+  dom.authRoleTag.hidden = !isAdmin;
+  dom.btnOpenTeam.hidden = !isAdmin;
+
+  await syncBackendProxyTicket(user);
+  attachAuthenticatedListeners(user, isAdmin);
+  setLoginGateScreen('authenticated');
+}
+
 // =========================================================================
 // Event Wiring
 // =========================================================================
 
 function bindEvents() {
-  // Listen for navigation updates posted from same-origin Ulinc proxy iframes
   window.addEventListener('message', (e) => {
     if (e.origin !== window.location.origin || !e.data) return;
     if (e.data.type === 'ulink:nav' && e.data.accountId) {
@@ -1587,13 +1845,42 @@ function bindEvents() {
     }
   });
 
-  // Google Sign-In / Sign-Out
-  dom.btnGoogleSignin.addEventListener('click', () => ensureSignedIn());
-  dom.btnGoogleSignout.addEventListener('click', async () => {
+  // Login Gate Controls
+  dom.btnLoginGoogle.addEventListener('click', handleGoogleLoginClick);
+
+  dom.btnRecheckAccess.addEventListener('click', async () => {
+    if (auth.currentUser) {
+      await auth.currentUser.getIdToken(true).catch(() => {});
+      await evaluateCurrentAuthUser(auth.currentUser);
+      if (!state.isApproved) {
+        showToast('Still waiting on admin approval for this email.', 'error');
+      }
+    }
+  });
+
+  const performSignOut = async () => {
     for (const id of [...state.tabOrder]) closeTab(id);
     await syncBackendProxyTicket(null);
     await signOut(auth);
-    showToast('Signed out.');
+  };
+  dom.btnRestrictedSignout.addEventListener('click', performSignOut);
+  dom.btnGoogleSignout.addEventListener('click', performSignOut);
+
+  // Scope Switcher (All / Team Shared / My Personal)
+  dom.scopeFilterGroup.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-scope]');
+    if (!btn) return;
+    state.scopeFilter = btn.dataset.scope;
+    dom.scopeFilterGroup.querySelectorAll('.scope-seg-btn').forEach((el) => {
+      el.classList.toggle('is-active', el === btn);
+    });
+    // Sync default import destination naturally with active tab
+    if (state.scopeFilter === 'PERSONAL') {
+      dom.importVisibilitySelect.value = 'personal';
+    } else if (state.scopeFilter === 'TEAM') {
+      dom.importVisibilitySelect.value = 'team';
+    }
+    renderRosterTable();
   });
 
   // Roster / Workspace switcher
@@ -1627,6 +1914,7 @@ function bindEvents() {
     if (state.activeTagFilter !== 'ALL') {
       dom.newUserTag.value = state.activeTagFilter;
     }
+    dom.newUserShared.checked = shouldImportAsShared();
     dom.addUserModal.hidden = false;
     setTimeout(() => dom.newUserName.focus(), 10);
   };
@@ -1642,6 +1930,7 @@ function bindEvents() {
 
   dom.addUserForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const isShared = dom.newUserShared.checked;
     const raw = {
       name: dom.newUserName.value,
       email: dom.newUserEmail.value,
@@ -1651,7 +1940,70 @@ function bindEvents() {
       active: true
     };
     closeAddModal();
-    await upsertAccountsBatch([raw], 'manual entry');
+    await upsertAccountsBatch([raw], 'manual entry', isShared);
+  });
+
+  // Admin Team Access Modal
+  dom.btnOpenTeam.addEventListener('click', () => {
+    renderTeamModal();
+    dom.teamModal.hidden = false;
+    setTimeout(() => dom.teamEmailInput.focus(), 10);
+  });
+  dom.btnCloseTeam.addEventListener('click', () => {
+    dom.teamModal.hidden = true;
+  });
+  dom.teamModal.addEventListener('click', (e) => {
+    if (e.target === dom.teamModal) dom.teamModal.hidden = true;
+  });
+
+  dom.teamAddForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.isAdmin || !auth.currentUser) return;
+    const emailLower = dom.teamEmailInput.value.trim().toLowerCase();
+    const label = dom.teamLabelInput.value.trim().slice(0, 120);
+
+    if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(emailLower)) {
+      showToast('Enter a valid Google email address.', 'error');
+      return;
+    }
+    if (emailLower === ADMIN_EMAIL) {
+      showToast('Your admin email already has permanent access.');
+      return;
+    }
+
+    try {
+      await setDoc(doc(db, 'allowedMembers', emailLower), {
+        email: emailLower,
+        label,
+        addedByUid: auth.currentUser.uid,
+        createdAt: serverTimestamp()
+      });
+      dom.teamEmailInput.value = '';
+      dom.teamLabelInput.value = '';
+      showToast(`Approved ${emailLower} for workspace access!`, 'success');
+    } catch (err) {
+      if (String(err && err.message).includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.CREATE, `allowedMembers/${emailLower}`);
+      } else {
+        showToast(`Could not add member: ${err.message}`, 'error');
+      }
+    }
+  });
+
+  dom.teamMemberList.addEventListener('click', async (e) => {
+    const btn = e.target.closest('.btn-revoke-member');
+    if (!btn || !state.isAdmin) return;
+    const row = btn.closest('[data-member-email]');
+    if (!row) return;
+    const emailLower = row.dataset.memberEmail;
+    try {
+      await deleteDoc(doc(db, 'allowedMembers', emailLower));
+      showToast(`Revoked access for ${emailLower}.`);
+    } catch (err) {
+      if (String(err && err.message).includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.DELETE, `allowedMembers/${emailLower}`);
+      }
+    }
   });
 
   // File Dropzone & Picker
@@ -1724,11 +2076,12 @@ function bindEvents() {
   });
 
   dom.btnExportRoster.addEventListener('click', () => {
-    if (state.roster.length === 0) {
-      showToast('No accounts in roster to export.', 'error');
+    const visible = getFilteredRoster();
+    if (visible.length === 0) {
+      showToast('No accounts in current view to export.', 'error');
       return;
     }
-    downloadBrowserCsv(RosterUtils.accountsToCsv(state.roster), 'ulink-roster-export.csv');
+    downloadBrowserCsv(RosterUtils.accountsToCsv(visible), 'ulink-roster-export.csv');
   });
 
   // Search, Filters, Bulk toggles
@@ -1745,8 +2098,7 @@ function bindEvents() {
   });
 
   dom.checkboxSelectAll.addEventListener('change', async () => {
-    const user = await ensureSignedIn();
-    if (!user) return;
+    if (!auth.currentUser || !state.isApproved) return;
     const checked = dom.checkboxSelectAll.checked;
     const batch = writeBatch(db);
     for (const acct of getFilteredRoster()) {
@@ -1769,11 +2121,19 @@ function bindEvents() {
   });
 
   dom.btnClearRoster.addEventListener('click', async () => {
-    if (state.roster.length === 0 || !auth.currentUser) return;
-    if (!window.confirm(`Remove all ${state.roster.length} accounts from your saved roster?`)) return;
-    for (const id of [...state.tabOrder]) closeTab(id);
+    const user = auth.currentUser;
+    if (!user || !state.isApproved) return;
+    const deletable = getFilteredRoster().filter(
+      (a) => a.ownerId === user.uid || (state.isAdmin && a.isShared)
+    );
+    if (deletable.length === 0) {
+      showToast('No deletable accounts in current view.', 'error');
+      return;
+    }
+    if (!window.confirm(`Remove ${deletable.length} account(s) from this roster view?`)) return;
+    for (const acct of deletable) closeTab(acct.id);
     const batch = writeBatch(db);
-    for (const acct of state.roster) {
+    for (const acct of deletable) {
       batch.delete(doc(db, 'rosterAccounts', acct.id));
     }
     await batch.commit().catch((err) => {
@@ -1781,10 +2141,10 @@ function bindEvents() {
         handleFirestoreError(err, OperationType.DELETE, 'rosterAccounts');
       }
     });
-    showToast('Cleared saved roster.');
+    showToast(`Removed ${deletable.length} account(s).`);
   });
 
-  // Inline cell edits (committed on change/blur)
+  // Inline cell edits
   dom.rosterTbody.addEventListener('change', async (e) => {
     const tr = e.target.closest('tr[data-id]');
     if (!tr) return;
@@ -1818,14 +2178,23 @@ function bindEvents() {
     const acct = getAccountById(id);
     if (!acct) return;
 
-    if (e.target.closest('.btn-toggle-row-code')) {
+    if (e.target.closest('.btn-toggle-visibility')) {
+      const nextShared = !acct.isShared;
+      await updateAccountFields(id, { isShared: nextShared });
+      showToast(
+        nextShared
+          ? `Shared ${acct.name} with Team Roster`
+          : `Moved ${acct.name} to My Personal Roster`,
+        'success'
+      );
+    } else if (e.target.closest('.btn-toggle-row-code')) {
       if (state.revealedRows.has(id)) state.revealedRows.delete(id);
       else state.revealedRows.add(id);
       renderRosterTable();
     } else if (e.target.closest('.btn-open-single')) {
       launchSelectedTabs(id);
     } else if (e.target.closest('.btn-clear-cookies')) {
-      const user = await ensureSignedIn();
+      const user = auth.currentUser;
       if (!user) return;
       const idToken = await user.getIdToken();
       await fetch(`/api/ulinc/${encodeURIComponent(id)}/clear-session`, {
@@ -2009,9 +2378,8 @@ function bindEvents() {
     if (e.target === dom.snippetsModal) dom.snippetsModal.hidden = true;
   });
 
-  dom.btnAddSnippet.addEventListener('click', async () => {
-    const user = await ensureSignedIn();
-    if (!user) return;
+  dom.btnAddSnippet.addEventListener('click', () => {
+    if (!auth.currentUser || !state.isApproved) return;
     state.settings.snippets.push({
       id: RosterUtils.generateId(),
       shortcut: '/new',
@@ -2055,8 +2423,9 @@ function bindEvents() {
     }
   });
 
-  // Keyboard Shortcuts
+  // Keyboard Shortcuts (active only when authenticated inside app-shell)
   window.addEventListener('keydown', (e) => {
+    if (!state.isApproved) return;
     const mod = isMac ? e.metaKey : e.ctrlKey;
     if (mod && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -2094,6 +2463,7 @@ function bindEvents() {
       if (!dom.paletteModal.hidden) closePalette();
       if (!dom.snippetsModal.hidden) dom.snippetsModal.hidden = true;
       if (!dom.addUserModal.hidden) dom.addUserModal.hidden = true;
+      if (!dom.teamModal.hidden) dom.teamModal.hidden = true;
     }
   });
 }
@@ -2105,25 +2475,8 @@ function bindEvents() {
 applySplitSettings();
 initSplitResizer();
 bindEvents();
-renderRosterTable();
-renderTabStrip();
+setLoginGateScreen('loading');
 
 onAuthStateChanged(auth, async (user) => {
-  state.user = user || null;
-  if (user) {
-    dom.btnGoogleSignin.hidden = true;
-    dom.authUserPill.hidden = false;
-    dom.authUserEmail.textContent = user.email || user.displayName || 'Signed in';
-    await syncBackendProxyTicket(user);
-    attachAuthenticatedListeners(user);
-  } else {
-    cleanupSubscriptions();
-    state.proxyReady = false;
-    state.roster = [];
-    dom.btnGoogleSignin.hidden = false;
-    dom.authUserPill.hidden = true;
-    dom.authUserEmail.textContent = '';
-    renderRosterTable();
-    renderTabStrip();
-  }
+  await evaluateCurrentAuthUser(user);
 });

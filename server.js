@@ -8,6 +8,7 @@ const { getFirestore } = require('firebase-admin/firestore');
 const firebaseConfig = require('./firebase-applet-config.json');
 
 const ULINC_ORIGIN = 'https://ulinc.co';
+const ADMIN_EMAIL = 'serdaralkan95@gmail.com';
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 const PROXY_COOKIE_NAME = '__ulink_ticket';
@@ -21,10 +22,11 @@ const adminDb = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
 
 const app = express();
 
-// In-memory hot caches backed by Firestore collections (proxyTickets & ulincSessions)
-const ticketCache = new Map(); // ticketHash -> { uid, expiresAt }
-const accountOwnerCache = new Map(); // accountId -> { ownerId, account, cachedAt }
-const sessionJarCache = new Map(); // accountId -> { ownerId, jar, authenticated, lastUrl, dirtyTimer }
+// Hot caches backed by Firestore
+const ticketCache = new Map(); // ticketHash -> { uid, email, expiresAt }
+const memberApprovalCache = new Map(); // emailLower -> { approved, cachedAt }
+const accountCache = new Map(); // accountId -> { account, cachedAt }
+const sessionJarCache = new Map(); // accountId -> { jar, ownerId, authenticated, lastUrl, dirtyTimer }
 
 function sha256Hex(input) {
   return crypto.createHash('sha256').update(String(input)).digest('hex');
@@ -94,21 +96,59 @@ function extractSetCookies(fetchRes) {
   return single ? [single] : [];
 }
 
-async function verifyBearerToken(req) {
-  const authHeader = String(req.headers.authorization || '');
-  if (!authHeader.startsWith('Bearer ')) {
-    return null;
+async function isEmailApprovedMember(email, emailVerified, bypassCache = false) {
+  if (!email || !emailVerified) return false;
+  const emailLower = String(email).trim().toLowerCase();
+  if (emailLower === ADMIN_EMAIL) return true;
+
+  const now = Date.now();
+  const cached = memberApprovalCache.get(emailLower);
+  if (!bypassCache && cached && now - cached.cachedAt < 15000) {
+    return cached.approved;
   }
-  const idToken = authHeader.slice(7).trim();
-  if (!idToken) return null;
+
   try {
-    return await adminAuth.verifyIdToken(idToken);
-  } catch (_) {
-    return null;
+    const snap = await adminDb.collection('allowedMembers').doc(emailLower).get();
+    const approved = snap.exists;
+    memberApprovalCache.set(emailLower, { approved, cachedAt: now });
+    return approved;
+  } catch (err) {
+    console.error('Error checking allowedMembers:', err.message);
+    return false;
   }
 }
 
-async function resolveProxyTicketUid(req) {
+async function verifyApprovedBearer(req) {
+  const authHeader = String(req.headers.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) {
+    return { ok: false, status: 401, error: 'Missing Authorization token' };
+  }
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) {
+    return { ok: false, status: 401, error: 'Empty Authorization token' };
+  }
+  try {
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    const approved = await isEmailApprovedMember(decoded.email, decoded.email_verified, false);
+    if (!approved) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Your Google account is not on the approved team allowlist.'
+      };
+    }
+    return {
+      ok: true,
+      uid: decoded.uid,
+      email: String(decoded.email || '').trim().toLowerCase(),
+      isAdmin: String(decoded.email || '').trim().toLowerCase() === ADMIN_EMAIL
+    };
+  } catch (_) {
+    return { ok: false, status: 401, error: 'Invalid or expired token' };
+  }
+}
+
+async function resolveProxyTicketCaller(req) {
   const cookies = parseCookiesHeader(req.headers.cookie);
   const rawTicket = cookies[PROXY_COOKIE_NAME];
   if (!rawTicket || rawTicket.length < 32) return null;
@@ -116,52 +156,62 @@ async function resolveProxyTicketUid(req) {
   const ticketHash = sha256Hex(rawTicket);
   const now = Date.now();
 
-  const cached = ticketCache.get(ticketHash);
-  if (cached) {
-    if (cached.expiresAt > now) return cached.uid;
+  let ticket = ticketCache.get(ticketHash);
+  if (!ticket || ticket.expiresAt <= now) {
     ticketCache.delete(ticketHash);
-  }
-
-  try {
-    const snap = await adminDb.collection('proxyTickets').doc(ticketHash).get();
-    if (!snap.exists) return null;
-    const data = snap.data();
-    if (!data || !data.uid || Number(data.expiresAt || 0) <= now) {
+    try {
+      const snap = await adminDb.collection('proxyTickets').doc(ticketHash).get();
+      if (!snap.exists) return null;
+      const data = snap.data();
+      if (!data || !data.uid || !data.email || Number(data.expiresAt || 0) <= now) {
+        return null;
+      }
+      ticket = { uid: data.uid, email: data.email, expiresAt: data.expiresAt };
+      ticketCache.set(ticketHash, ticket);
+    } catch (err) {
+      console.error('Error reading proxy ticket:', err.message);
       return null;
     }
-    ticketCache.set(ticketHash, { uid: data.uid, expiresAt: data.expiresAt });
-    return data.uid;
-  } catch (err) {
-    console.error('Error verifying proxy ticket:', err.message);
+  }
+
+  // Re-verify allowlist membership (cached 15s) so revoked members lose iframe access promptly
+  const stillApproved = await isEmailApprovedMember(ticket.email, true, false);
+  if (!stillApproved) {
+    ticketCache.delete(ticketHash);
     return null;
   }
+
+  return ticket;
 }
 
-async function getAuthorizedAccount(accountId, uid, bypassCache = false) {
-  if (!accountId || !uid) return null;
+async function getAuthorizedAccount(accountId, callerUid, bypassCache = false) {
+  if (!accountId || !callerUid) return null;
   const now = Date.now();
-  const cached = accountOwnerCache.get(accountId);
-  if (!bypassCache && cached && now - cached.cachedAt < 20000) {
-    return cached.ownerId === uid ? cached.account : null;
+  const cached = accountCache.get(accountId);
+  let account = null;
+
+  if (!bypassCache && cached && now - cached.cachedAt < 15000) {
+    account = cached.account;
+  } else {
+    const snap = await adminDb.collection('rosterAccounts').doc(accountId).get();
+    if (!snap.exists) {
+      accountCache.delete(accountId);
+      return null;
+    }
+    account = { id: snap.id, ...snap.data() };
+    accountCache.set(accountId, { account, cachedAt: now });
   }
 
-  const snap = await adminDb.collection('rosterAccounts').doc(accountId).get();
-  if (!snap.exists) {
-    accountOwnerCache.delete(accountId);
-    return null;
+  // Authorized if caller owns this personal account OR if account is shared with the approved team
+  if (account.ownerId === callerUid || account.isShared === true) {
+    return account;
   }
-  const data = snap.data();
-  if (!data || data.ownerId !== uid) {
-    return null;
-  }
-  const account = { id: snap.id, ...data };
-  accountOwnerCache.set(accountId, { ownerId: data.ownerId, account, cachedAt: now });
-  return account;
+  return null;
 }
 
-async function loadAccountSessionState(accountId, ownerId) {
+async function loadAccountSessionState(accountId, accountOwnerId) {
   let state = sessionJarCache.get(accountId);
-  if (state && state.ownerId === ownerId) {
+  if (state) {
     return state;
   }
 
@@ -173,7 +223,7 @@ async function loadAccountSessionState(accountId, ownerId) {
     const snap = await adminDb.collection('ulincSessions').doc(accountId).get();
     if (snap.exists) {
       const data = snap.data();
-      if (data && data.ownerId === ownerId && data.cookiesJson) {
+      if (data && data.cookiesJson) {
         jar = JSON.parse(data.cookiesJson);
         authenticated = Boolean(data.authenticated);
         lastUrl = data.lastUrl || '/';
@@ -184,7 +234,7 @@ async function loadAccountSessionState(accountId, ownerId) {
   }
 
   state = {
-    ownerId,
+    ownerId: accountOwnerId,
     jar,
     authenticated,
     lastUrl,
@@ -205,7 +255,7 @@ async function persistAccountSessionNow(accountId, sessionState) {
       .collection('ulincSessions')
       .doc(accountId)
       .set({
-        ownerId: sessionState.ownerId,
+        ownerId: String(sessionState.ownerId || ''),
         cookiesJson: JSON.stringify(sessionState.jar || {}),
         authenticated: Boolean(sessionState.authenticated),
         lastUrl: String(sessionState.lastUrl || '/').slice(0, 2000),
@@ -422,17 +472,13 @@ function rewriteHtmlForAccount(html, accountId) {
   const prefix = `/u/${encodeURIComponent(accountId)}/p`;
   let out = String(html || '');
 
-  // Rewrite explicit ulinc.co URLs
   out = out.replace(/https?:\/\/ulinc\.co(?=\/)/gi, prefix);
   out = out.replace(/(["'])https?:\/\/ulinc\.co\1/gi, `$1${prefix}/$1`);
-
-  // Rewrite root-relative HTML attributes (skipping protocol-relative // and already-rewritten /u/)
   out = out.replace(
     /\b(href|src|action|data-url|data-src|poster)=(["'])\/(?!\/|u\/)/gi,
     `$1=$2${prefix}/`
   );
 
-  // Inject client-side fetch/XHR/navigation/snippet shim at top of <head>
   const shim = buildInjectedProxyShim(accountId);
   if (/<head[^>]*>/i.test(out)) {
     out = out.replace(/<head[^>]*>/i, (match) => `${match}${shim}`);
@@ -451,7 +497,7 @@ function rewriteCssForAccount(css, accountId) {
 }
 
 // =========================================================================
-// API Routes (JSON body parser scoped only to /api so /u/* streams raw body)
+// API Routes
 // =========================================================================
 
 app.get('/api/health', (_req, res) => {
@@ -459,9 +505,9 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.post('/api/proxy-session', express.json({ limit: '64kb' }), async (req, res) => {
-  const decoded = await verifyBearerToken(req);
-  if (!decoded) {
-    return res.status(401).json({ error: 'Unauthorized' });
+  const caller = await verifyApprovedBearer(req);
+  if (!caller.ok) {
+    return res.status(caller.status).json({ error: caller.error });
   }
 
   const rawTicket = crypto.randomBytes(32).toString('hex');
@@ -469,9 +515,10 @@ app.post('/api/proxy-session', express.json({ limit: '64kb' }), async (req, res)
   const now = Date.now();
   const expiresAt = now + TICKET_TTL_MS;
 
-  ticketCache.set(ticketHash, { uid: decoded.uid, expiresAt });
+  ticketCache.set(ticketHash, { uid: caller.uid, email: caller.email, expiresAt });
   await adminDb.collection('proxyTickets').doc(ticketHash).set({
-    uid: decoded.uid,
+    uid: caller.uid,
+    email: caller.email,
     createdAt: now,
     expiresAt
   });
@@ -487,7 +534,7 @@ app.post('/api/proxy-session', express.json({ limit: '64kb' }), async (req, res)
   if (isHttps) cookieParts.push('Secure');
 
   res.setHeader('Set-Cookie', cookieParts.join('; '));
-  return res.json({ ok: true });
+  return res.json({ ok: true, isAdmin: caller.isAdmin });
 });
 
 app.post('/api/proxy-logout', async (req, res) => {
@@ -506,11 +553,11 @@ app.post('/api/proxy-logout', async (req, res) => {
 });
 
 app.post('/api/ulinc/:accountId/clear-session', express.json({ limit: '32kb' }), async (req, res) => {
-  const decoded = await verifyBearerToken(req);
-  if (!decoded) return res.status(401).json({ error: 'Unauthorized' });
+  const caller = await verifyApprovedBearer(req);
+  if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
 
   const { accountId } = req.params;
-  const account = await getAuthorizedAccount(accountId, decoded.uid, true);
+  const account = await getAuthorizedAccount(accountId, caller.uid, true);
   if (!account) return res.status(404).json({ error: 'Account not found' });
 
   sessionJarCache.delete(accountId);
@@ -519,13 +566,13 @@ app.post('/api/ulinc/:accountId/clear-session', express.json({ limit: '32kb' }),
 });
 
 app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), async (req, res) => {
-  const decoded = await verifyBearerToken(req);
-  if (!decoded) return res.status(401).json({ error: 'Unauthorized' });
+  const caller = await verifyApprovedBearer(req);
+  if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
 
   const { accountId } = req.params;
   const forceReset = Boolean(req.body && req.body.forceReset);
 
-  const account = await getAuthorizedAccount(accountId, decoded.uid, true);
+  const account = await getAuthorizedAccount(accountId, caller.uid, true);
   if (!account) {
     return res.status(404).json({ state: 'error', error: 'Roster account not found.' });
   }
@@ -542,10 +589,9 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
     await adminDb.collection('ulincSessions').doc(accountId).delete().catch(() => {});
   }
 
-  const sessionState = await loadAccountSessionState(accountId, decoded.uid);
+  const sessionState = await loadAccountSessionState(accountId, account.ownerId);
 
   try {
-    // 1. Fast-pass check if cached cookie jar is already authenticated on ulinc.co
     if (!forceReset && Object.keys(sessionState.jar).length > 0) {
       const checkUrl = `${ULINC_ORIGIN}${sessionState.lastUrl && sessionState.lastUrl !== '/login' ? sessionState.lastUrl : '/'}`;
       const checkRes = await fetch(checkUrl, {
@@ -595,7 +641,6 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
       }
     }
 
-    // 2. Fetch GET /login to obtain fresh Laravel session cookie + CSRF _token
     const loginGetRes = await fetch(`${ULINC_ORIGIN}/login`, {
       method: 'GET',
       redirect: 'manual',
@@ -613,7 +658,6 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
 
     mergeSetCookies(sessionState.jar, extractSetCookies(loginGetRes));
 
-    // If GET /login itself redirected away from /login (remember_web cookie kicked in)
     if (loginGetRes.status >= 300 && loginGetRes.status < 400) {
       const loc = loginGetRes.headers.get('location') || '/';
       const parsedLoc = new URL(loc, ULINC_ORIGIN);
@@ -633,7 +677,6 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
     const loginHtml = await loginGetRes.text();
     const csrfToken = extractCsrfTokenFromHtml(loginHtml);
 
-    // 3. Submit POST https://ulinc.co/login with _token + email + password + sign=1 + remember=1
     const formParams = new URLSearchParams();
     if (csrfToken) formParams.set('_token', csrfToken);
     formParams.set('email', String(account.email).trim());
@@ -652,9 +695,7 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
     if (sessionState.jar['XSRF-TOKEN']) {
       try {
         postHeaders['X-XSRF-TOKEN'] = decodeURIComponent(sessionState.jar['XSRF-TOKEN']);
-      } catch (_) {
-        // ignore malformed cookie encoding
-      }
+      } catch (_) {}
     }
 
     const postRes = await fetch(`${ULINC_ORIGIN}/login`, {
@@ -677,7 +718,6 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
       const parsedLoc = new URL(loc, ULINC_ORIGIN);
 
       if (parsedLoc.pathname === '/login' || parsedLoc.pathname.startsWith('/login/')) {
-        // Follow back to /login once to read validation error banner
         let errBanner = '';
         const errRes = await fetch(parsedLoc.toString(), {
           method: 'GET',
@@ -770,19 +810,19 @@ function readRawRequestBody(req) {
 }
 
 async function handleUlincProxyRequest(req, res, accountId, upstreamPathWithQuery) {
-  const uid = await resolveProxyTicketUid(req);
-  if (!uid) {
+  const caller = await resolveProxyTicketCaller(req);
+  if (!caller) {
     return res
       .status(401)
-      .send('Session expired. Please sign in with Google in the Ulink Viewer header and reload.');
+      .send('Session expired or unauthorized. Please sign in with Google in Ulink Viewer and reload.');
   }
 
-  const account = await getAuthorizedAccount(accountId, uid, false);
+  const account = await getAuthorizedAccount(accountId, caller.uid, false);
   if (!account) {
     return res.status(403).send('Forbidden: you do not have access to this Ulinc account.');
   }
 
-  const sessionState = await loadAccountSessionState(accountId, uid);
+  const sessionState = await loadAccountSessionState(accountId, account.ownerId);
   const cleanRel = upstreamPathWithQuery.startsWith('/')
     ? upstreamPathWithQuery
     : `/${upstreamPathWithQuery}`;
@@ -811,9 +851,7 @@ async function handleUlincProxyRequest(req, res, accountId, upstreamPathWithQuer
     if (sessionState.jar['XSRF-TOKEN']) {
       try {
         upstreamHeaders['X-XSRF-TOKEN'] = decodeURIComponent(sessionState.jar['XSRF-TOKEN']);
-      } catch (_) {
-        // ignore
-      }
+      } catch (_) {}
     }
 
     const upstreamRes = await fetch(targetUrl, {
@@ -825,7 +863,6 @@ async function handleUlincProxyRequest(req, res, accountId, upstreamPathWithQuer
 
     const cookiesChanged = mergeSetCookies(sessionState.jar, extractSetCookies(upstreamRes));
 
-    // Track last visited HTML page path (excluding assets)
     const contentType = String(upstreamRes.headers.get('content-type') || '');
     if (
       req.method === 'GET' &&
@@ -839,7 +876,6 @@ async function handleUlincProxyRequest(req, res, accountId, upstreamPathWithQuer
       schedulePersistAccountSession(accountId, sessionState);
     }
 
-    // Rewrite redirects to stay inside /u/:accountId/p/...
     if (upstreamRes.status >= 300 && upstreamRes.status < 400) {
       const loc = upstreamRes.headers.get('location');
       if (loc) {
@@ -898,11 +934,9 @@ app.all('/u/:accountId/p*', (req, res) => {
   handleUlincProxyRequest(req, res, accountId, tail);
 });
 
-// Static Frontend Assets (built into ./public)
 const publicDir = path.join(__dirname, 'public');
 app.use(express.static(publicDir, { index: 'index.html' }));
 
-// Fallback Referer-based asset router for any dynamically created root-relative Ulinc asset
 app.use((req, res, next) => {
   const referer = String(req.headers.referer || '');
   const match = referer.match(/\/u\/([^/?#]+)\/p(?:\/|$)/);
@@ -913,7 +947,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// SPA fallback
 app.get('*', (_req, res) => {
   res.sendFile(path.join(publicDir, 'index.html'));
 });

@@ -1,14 +1,46 @@
 {
   "entities": {
+    "AllowedMember": {
+      "title": "Approved Workspace Team Member",
+      "description": "Allowlist entry granting a verified Google account email access past the Ulink Viewer login screen.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Lowercase Google account email address matching the document ID.",
+          "maxLength": 320,
+          "pattern": "^[a-z0-9._%+-]+@[a-z0-9.-]+[.][a-z]{2,}$"
+        },
+        "label": {
+          "type": "string",
+          "description": "Optional teammate name or role note.",
+          "maxLength": 120
+        },
+        "addedByUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace admin who approved this member.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Creation server timestamp."
+        }
+      },
+      "required": ["email", "label", "addedByUid", "createdAt"]
+    },
     "RosterAccount": {
       "title": "Ulinc Roster Account",
-      "description": "A saved Ulinc client login and associated Calendly booking link owned by a signed-in workspace user.",
+      "description": "A saved Ulinc client login and associated Calendly booking link, either shared with approved team members or private to its owner.",
       "type": "object",
       "properties": {
         "ownerId": {
           "type": "string",
-          "description": "Firebase Auth UID of the user who owns this roster entry.",
+          "description": "Firebase Auth UID of the user who created this roster entry.",
           "maxLength": 128
+        },
+        "isShared": {
+          "type": "boolean",
+          "description": "True if visible to all approved team members (Team Roster); false if private to ownerId (Personal Roster)."
         },
         "name": {
           "type": "string",
@@ -51,6 +83,7 @@
       },
       "required": [
         "ownerId",
+        "isShared",
         "name",
         "email",
         "code",
@@ -109,7 +142,7 @@
       "properties": {
         "ownerId": {
           "type": "string",
-          "description": "Firebase Auth UID of the account owner.",
+          "description": "Firebase Auth UID of the account creator.",
           "maxLength": 128
         },
         "cookiesJson": {
@@ -135,13 +168,18 @@
     },
     "ProxyTicket": {
       "title": "Server-Owned Browser Proxy Session Ticket",
-      "description": "Opaque HttpOnly iframe proxy ticket minted after Firebase ID token verification.",
+      "description": "Opaque HttpOnly iframe proxy ticket minted after Firebase ID token and team allowlist verification.",
       "type": "object",
       "properties": {
         "uid": {
           "type": "string",
           "description": "Verified Firebase Auth UID.",
           "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "description": "Verified lowercase email address of the approved member.",
+          "maxLength": 320
         },
         "expiresAt": {
           "type": "number",
@@ -152,13 +190,17 @@
           "description": "Creation timestamp in epoch milliseconds."
         }
       },
-      "required": ["uid", "expiresAt", "createdAt"]
+      "required": ["uid", "email", "expiresAt", "createdAt"]
     }
   },
   "firestore": {
+    "/allowedMembers/{memberEmail}": {
+      "schema": "AllowedMember",
+      "description": "Team allowlist keyed by lowercase Google email address; managed by workspace admin."
+    },
     "/rosterAccounts/{accountId}": {
       "schema": "RosterAccount",
-      "description": "Saved Ulinc accounts and Calendly links scoped to ownerId."
+      "description": "Saved Ulinc accounts supporting both Shared Team Roster (isShared == true) and Personal Roster (isShared == false)."
     },
     "/workspacePrefs/{userId}": {
       "schema": "WorkspacePrefs",

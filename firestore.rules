@@ -3,10 +3,19 @@ rules_version = '2';
 // ===============================================================
 // Assumed Data Model
 // ===============================================================
+// Collection: allowedMembers
+// Document ID: {memberEmail} (lowercase Google account email)
+// Fields:
+//   - email:      string    (required, immutable, == memberEmail, 5 <= size <= 320, lowercase email)
+//   - label:      string    (required, 0 <= size <= 120) - Teammate name or role note
+//   - addedByUid: string    (required, immutable, == request.auth.uid on create, 1 <= size <= 128)
+//   - createdAt:  timestamp (required, immutable, == request.time on create)
+//
 // Collection: rosterAccounts
 // Document ID: auto-generated Firestore ID ({accountId})
 // Fields:
-//   - ownerId:   string    (required, immutable, 1 <= size <= 128) - UID of owning user
+//   - ownerId:   string    (required, immutable, 1 <= size <= 128) - UID of creating user
+//   - isShared:  bool      (required) - true = Team Shared Roster, false = Personal Private Roster
 //   - name:      string    (required, 1 <= size <= 160) - Ulinc account display name
 //   - email:     string    (required, 5 <= size <= 320, valid email) - Ulinc login email
 //   - code:      string    (required, 0 <= size <= 256) - Ulinc login password/code
@@ -37,22 +46,24 @@ rules_version = '2';
 // ===============================================================
 // Access Matrix
 // ===============================================================
+// Collection: allowedMembers/{memberEmail}
+//   get:    workspace admin OR signed-in user checking strictly their own verified email doc
+//   list:   workspace admin only (prevents teammate email enumeration by non-admins)
+//   create: workspace admin only (addedByUid == request.auth.uid)
+//   update: workspace admin only -> mutable: [label]
+//   delete: workspace admin only
+//
 // Collection: rosterAccounts/{accountId}
-//   get/list: owner only (proven by resource.data.ownerId == request.auth.uid)
-//   create:   owner only (request.resource.data.ownerId == request.auth.uid)
-//   update:   owner only -> mutable: [name, email, code, calendar, tag, active, updatedAt]
-//   delete:   owner only (resource.data.ownerId == request.auth.uid)
+//   get/list: approved team members only, where ownerId == request.auth.uid OR isShared == true
+//   create:   approved team members only (ownerId == request.auth.uid)
+//   update:   approved owner (or admin on shared doc) -> [isShared, name, email, code, calendar, tag, active, updatedAt];
+//             approved teammate on shared doc -> [name, email, code, calendar, tag, active, updatedAt]
+//   delete:   approved owner, or workspace admin on a shared team doc
 //
 // Collection: workspacePrefs/{userId}
-//   get/list: owner only (proven by request.auth.uid == userId)
-//   create:   owner only (request.auth.uid == userId && ownerId == userId)
-//   update:   owner only -> mutable: [splitRatio, calendlyCollapsed, staggerMs, snippetsJson, updatedAt]
-//   delete:   owner only (request.auth.uid == userId)
+//   get/list/create/update/delete: approved team member owning {userId}
 //
-// Collection: ulincSessions/{accountId}
-//   read/write: server only via Firebase Admin SDK (client denied)
-//
-// Collection: proxyTickets/{ticketHash}
+// Collection: ulincSessions/{accountId} & proxyTickets/{ticketHash}
 //   read/write: server only via Firebase Admin SDK (client denied)
 // ===============================================================
 
@@ -64,6 +75,20 @@ service cloud.firestore {
 
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email == 'serdaralkan95@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isApprovedMember() {
+      return isAdmin()
+        || (isAuthenticated()
+          && request.auth.token.email_verified == true
+          && request.auth.token.email is string
+          && exists(/databases/$(database)/documents/allowedMembers/$(request.auth.token.email.lower())));
     }
 
     function hasRequiredFields(fields) {
@@ -85,18 +110,39 @@ service cloud.firestore {
         && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$");
     }
 
+    function isValidLowercaseEmail(email) {
+      return email is string
+        && email.size() >= 5
+        && email.size() <= 320
+        && email.matches("^[a-z0-9._%+-]+@[a-z0-9.-]+[.][a-z]{2,}$");
+    }
+
     function isValidOptionalUrl(url) {
       return url is string
         && url.size() <= 2048
         && (url.size() == 0 || url.matches("^https://.+") || url.matches("^http://.+"));
     }
 
+    function isValidAllowedMember(data, memberEmail) {
+      return hasRequiredFields(['email', 'label', 'addedByUid', 'createdAt'])
+        && hasOnlyAllowedFields(['email', 'label', 'addedByUid', 'createdAt'])
+        && isValidLowercaseEmail(data.email)
+        && data.email == memberEmail
+        && data.label is string
+        && data.label.size() <= 120
+        && data.addedByUid is string
+        && data.addedByUid.size() >= 1
+        && data.addedByUid.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
     function isValidRosterAccount(data) {
-      return hasRequiredFields(['ownerId', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'createdAt', 'updatedAt'])
-        && hasOnlyAllowedFields(['ownerId', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'createdAt', 'updatedAt'])
+      return hasRequiredFields(['ownerId', 'isShared', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'isShared', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'createdAt', 'updatedAt'])
         && data.ownerId is string
         && data.ownerId.size() >= 1
         && data.ownerId.size() <= 128
+        && data.isShared is bool
         && data.name is string
         && data.name.size() >= 1
         && data.name.size() <= 160
@@ -130,34 +176,60 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    match /allowedMembers/{memberEmail} {
+      allow get: if isAdmin()
+        || (isAuthenticated()
+          && request.auth.token.email_verified == true
+          && request.auth.token.email is string
+          && request.auth.token.email.lower() == memberEmail);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.addedByUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && isValidAllowedMember(request.resource.data, memberEmail);
+      allow update: if isAdmin()
+        && areImmutableFieldsUnchanged(['email', 'addedByUid', 'createdAt'])
+        && isValidAllowedMember(request.resource.data, memberEmail);
+      allow delete: if isAdmin();
+    }
+
     match /rosterAccounts/{accountId} {
-      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
-      allow create: if isAuthenticated()
+      allow get, list: if isApprovedMember()
+        && (resource.data.ownerId == request.auth.uid || resource.data.isShared == true);
+      allow create: if isApprovedMember()
         && request.resource.data.ownerId == request.auth.uid
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time
         && isValidRosterAccount(request.resource.data);
-      allow update: if isAuthenticated()
-        && resource.data.ownerId == request.auth.uid
+      allow update: if isApprovedMember()
         && request.resource.data.updatedAt == request.time
-        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
-        && isValidRosterAccount(request.resource.data);
-      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+        && isValidRosterAccount(request.resource.data)
+        && (
+          ((resource.data.ownerId == request.auth.uid || (isAdmin() && resource.data.get('isShared', false) == true))
+            && areImmutableFieldsUnchanged(['ownerId', 'createdAt']))
+          ||
+          (resource.data.get('isShared', false) == true
+            && areImmutableFieldsUnchanged(['ownerId', 'createdAt', 'isShared']))
+        );
+      allow delete: if isApprovedMember()
+        && (resource.data.ownerId == request.auth.uid || (isAdmin() && resource.data.get('isShared', false) == true));
     }
 
     match /workspacePrefs/{userId} {
-      allow get, list: if isOwner(userId);
-      allow create: if isOwner(userId)
+      allow get, list: if isApprovedMember() && isOwner(userId);
+      allow create: if isApprovedMember()
+        && isOwner(userId)
         && request.resource.data.ownerId == userId
         && request.resource.data.ownerId == request.auth.uid
         && request.resource.data.updatedAt == request.time
         && isValidWorkspacePrefs(request.resource.data);
-      allow update: if isOwner(userId)
+      allow update: if isApprovedMember()
+        && isOwner(userId)
         && resource.data.ownerId == request.auth.uid
         && request.resource.data.updatedAt == request.time
         && areImmutableFieldsUnchanged(['ownerId'])
         && isValidWorkspacePrefs(request.resource.data);
-      allow delete: if isOwner(userId);
+      allow delete: if isApprovedMember() && isOwner(userId);
     }
 
     match /ulincSessions/{accountId} {

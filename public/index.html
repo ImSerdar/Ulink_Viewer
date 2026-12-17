@@ -6,7 +6,7 @@
     <title>Ulink Viewer — Multi-Account Ulinc &amp; Calendly Workspace</title>
     <meta
       name="description"
-      content="Multi-account Ulinc auto-login workspace with Excel/CSV roster management and side-by-side 2/3 Ulinc + 1/3 Calendly split view."
+      content="Private team workspace for multi-account Ulinc auto-login and side-by-side 2/3 Ulinc + 1/3 Calendly scheduling."
     />
     <link
       rel="icon"
@@ -22,8 +22,114 @@
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <div class="app-shell" id="app-shell">
-      <!-- Top App Chrome: Roster Switcher + Generated Account Tabs + Quick Jump + Auth -->
+    <!-- =====================================================================
+         DEDICATED FULL-SCREEN LOGIN & TEAM ALLOWLIST GATE
+         ===================================================================== -->
+    <div class="login-gate" id="login-gate">
+      <!-- State 1: Initial Session Verification Spinner -->
+      <div class="login-loading-box" id="login-loading-state">
+        <div class="spinner-ring"></div>
+        <span>Verifying workspace session…</span>
+      </div>
+
+      <!-- State 2: Dedicated Sign-In Card -->
+      <div class="login-card" id="login-signin-state" hidden>
+        <div class="login-brand-row">
+          <span class="login-brand-mark">U</span>
+          <span class="login-brand-name">Ulink Viewer</span>
+        </div>
+
+        <h1 class="login-heading">Sign in to your workspace</h1>
+        <p class="login-lead">
+          Manage client Ulinc accounts and side-by-side Calendly booking panels from one unified browser tab.
+        </p>
+
+        <ul class="login-feature-list">
+          <li>
+            <span class="login-check-icon" aria-hidden="true">✓</span>
+            <div>
+              <strong>Isolated Multi-Account Sessions</strong>
+              <span>Keep 20+ Ulinc client logins active simultaneously without cookie conflicts.</span>
+            </div>
+          </li>
+          <li>
+            <span class="login-check-icon" aria-hidden="true">✓</span>
+            <div>
+              <strong>2/3 Ulinc + 1/3 Calendly Split</strong>
+              <span>Pre-fill prospect details and use Text Blaze &amp; <code>/cal</code> shortcuts seamlessly.</span>
+            </div>
+          </li>
+          <li>
+            <span class="login-check-icon" aria-hidden="true">✓</span>
+            <div>
+              <strong>Shared Team &amp; Personal Rosters</strong>
+              <span>Collaborate on shared agency pods or maintain private personal accounts.</span>
+            </div>
+          </li>
+        </ul>
+
+        <button type="button" class="google-signin-cta" id="btn-login-google">
+          <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+            <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+            <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+            <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
+            <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+          </svg>
+          <span>Continue with Google</span>
+        </button>
+
+        <div class="login-popup-fallback" id="login-popup-fallback" role="alert" hidden>
+          <p id="login-popup-fallback-text">
+            Sign-in popups are blocked inside embedded preview panes. Open Ulink Viewer in a full browser tab:
+          </p>
+          <a
+            id="login-open-standalone"
+            href="/"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn btn-primary"
+            style="width: 100%;"
+          >
+            Open in Browser to Sign In
+          </a>
+        </div>
+
+        <p class="login-footnote">Access is restricted to approved team accounts.</p>
+      </div>
+
+      <!-- State 3: Unapproved Account ("Access Restricted") Card -->
+      <div class="login-card" id="login-restricted-state" hidden>
+        <div class="login-brand-row">
+          <span class="login-brand-mark is-restricted">!</span>
+          <span class="login-brand-name">Access Restricted</span>
+        </div>
+
+        <h2 class="login-heading" style="font-size: 20px;">Approval required</h2>
+        <p class="login-lead">
+          You signed in as <strong id="restricted-email-label"></strong>, which isn't on the approved team list yet.
+        </p>
+
+        <div class="restricted-hint-box">
+          Ask your workspace admin to add your Google email under <strong>Team Access</strong>, then click
+          <strong>Re-check Access</strong> below.
+        </div>
+
+        <div style="display: flex; gap: 8px; margin-top: 16px;">
+          <button type="button" class="btn btn-primary" id="btn-recheck-access" style="flex: 1;">
+            Re-check Access
+          </button>
+          <button type="button" class="btn" id="btn-restricted-signout" style="flex: 1;">
+            Switch Account
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- =====================================================================
+         AUTHENTICATED WORKSPACE SHELL (Hidden until approved login completes)
+         ===================================================================== -->
+    <div class="app-shell" id="app-shell" hidden>
+      <!-- Top App Chrome: Roster Switcher + Generated Account Tabs + Quick Jump + Team + Profile -->
       <header class="top-chrome" id="top-chrome">
         <button
           type="button"
@@ -75,20 +181,28 @@
             <span>Snippets</span>
           </button>
 
-          <div class="chrome-divider" aria-hidden="true"></div>
-
-          <!-- Signed-Out Button -->
+          <!-- Admin-Only Team Allowlist Button -->
           <button
             type="button"
-            class="btn btn-sm btn-primary"
-            id="btn-google-signin"
-            style="height: 30px;"
+            class="chrome-icon-btn"
+            id="btn-open-team"
+            title="Manage Approved Team Emails"
+            hidden
           >
-            <span>Sign in with Google</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+              <circle cx="9" cy="7" r="4"></circle>
+              <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+              <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+            </svg>
+            <span>Team</span>
+            <span class="roster-count-pill" id="team-count-pill">1</span>
           </button>
 
-          <!-- Signed-In User Pill -->
-          <div class="auth-user-pill" id="auth-user-pill" hidden>
+          <div class="chrome-divider" aria-hidden="true"></div>
+
+          <div class="auth-user-pill" id="auth-user-pill">
+            <span class="auth-role-tag" id="auth-role-tag" hidden>Admin</span>
             <span class="auth-user-email" id="auth-user-email"></span>
             <button type="button" class="auth-signout-btn" id="btn-google-signout" title="Sign out">
               Sign out
@@ -97,22 +211,6 @@
         </div>
       </header>
 
-      <!-- Embedded Preview / Popup Fallback Banner -->
-      <div class="auth-fallback-banner" id="auth-fallback-banner" role="alert" hidden>
-        <span id="auth-fallback-msg">
-          Sign-in popups are restricted in embedded previews. Open the workspace in a full browser tab to sign in:
-        </span>
-        <a
-          id="auth-open-standalone-link"
-          href="/"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="btn btn-sm btn-primary"
-        >
-          Open in Browser to Sign In
-        </a>
-      </div>
-
       <!-- Main Stage: Persistent Roster Overlay + Background-Mounted Split Workspace -->
       <main class="main-stage" id="main-stage">
         <!-- LAYER 1: Initial / Persistent Roster & Smart Import Screen -->
@@ -120,14 +218,22 @@
           <div class="roster-container">
             <div class="roster-header">
               <div class="roster-title-group">
-                <h1>Ulinc &amp; Calendly Account Roster</h1>
+                <h2>Ulinc &amp; Calendly Account Roster</h2>
                 <p class="roster-subtitle">
                   Drop an Excel/CSV sheet or paste rows straight from Google Sheets/Excel
-                  (<code>Name, Email, Code, Calendar</code>). Your roster stays saved to your account across devices.
+                  (<code>Name, Email, Code, Calendar</code>). Share accounts with your team or keep them personal.
                 </p>
               </div>
 
               <div class="roster-cta-group">
+                <label class="import-dest-wrap" title="Choose whether imported accounts are shared with the team or kept private">
+                  <span>Import to:</span>
+                  <select id="import-visibility-select" class="import-dest-select">
+                    <option value="team">Team Shared</option>
+                    <option value="personal">My Personal</option>
+                  </select>
+                </label>
+
                 <button type="button" class="btn" id="btn-download-template" title="Download sample CSV template">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -217,6 +323,19 @@
             <div class="roster-table-card">
               <div class="roster-toolbar">
                 <div class="roster-toolbar-left">
+                  <!-- Scope Segmented Control: Both Team Shared & Personal Private -->
+                  <div class="scope-segmented" id="scope-filter-group" role="tablist" aria-label="Roster Scope">
+                    <button type="button" class="scope-seg-btn is-active" data-scope="ALL">
+                      All (<span id="count-scope-all">0</span>)
+                    </button>
+                    <button type="button" class="scope-seg-btn" data-scope="TEAM">
+                      Team Shared (<span id="count-scope-team">0</span>)
+                    </button>
+                    <button type="button" class="scope-seg-btn" data-scope="PERSONAL">
+                      My Personal (<span id="count-scope-personal">0</span>)
+                    </button>
+                  </div>
+
                   <div class="search-input-wrap">
                     <svg
                       class="search-icon"
@@ -234,7 +353,7 @@
                       type="search"
                       id="roster-search-input"
                       class="search-input"
-                      placeholder="Filter accounts by name, email, tag…"
+                      placeholder="Filter by name, email, pod…"
                       aria-label="Filter accounts"
                     />
                   </div>
@@ -249,7 +368,7 @@
                     Export CSV
                   </button>
                   <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-roster">
-                    Clear All
+                    Clear My / Selected
                   </button>
                 </div>
               </div>
@@ -262,16 +381,17 @@
                         <input
                           type="checkbox"
                           id="checkbox-select-all"
-                          title="Select or deselect all accounts"
+                          title="Select or deselect visible accounts"
                         />
                       </th>
-                      <th style="min-width: 165px;">Name</th>
-                      <th style="min-width: 210px;">Ulinc Email</th>
-                      <th style="min-width: 165px;">Code (Password)</th>
-                      <th style="min-width: 265px;">Calendly / Booking Link</th>
-                      <th style="width: 108px;">Group / Pod</th>
-                      <th style="width: 118px;">Session</th>
-                      <th style="width: 96px; text-align: right;">Actions</th>
+                      <th style="min-width: 155px;">Name</th>
+                      <th style="min-width: 205px;">Ulinc Email</th>
+                      <th style="min-width: 155px;">Code (Password)</th>
+                      <th style="min-width: 245px;">Calendly / Booking Link</th>
+                      <th style="width: 98px;">Pod</th>
+                      <th style="width: 96px;">Access</th>
+                      <th style="width: 108px;">Session</th>
+                      <th style="width: 92px; text-align: right;">Actions</th>
                     </tr>
                   </thead>
                   <tbody id="roster-tbody"></tbody>
@@ -279,10 +399,10 @@
               </div>
 
               <div class="empty-roster-state" id="empty-roster-state">
-                <h3 id="empty-state-heading">No user accounts loaded yet</h3>
+                <h3 id="empty-state-heading">No accounts in this view yet</h3>
                 <p id="empty-state-desc">
-                  Sign in with Google or drop your <strong>Excel (.xlsx)</strong> / <strong>CSV</strong> sheet above to
-                  save your client roster and launch isolated Ulinc + Calendly tabs in your browser.
+                  Drop your <strong>Excel (.xlsx)</strong> or <strong>CSV</strong> sheet above, paste cells from
+                  Google Sheets/Excel, or add an account manually.
                 </p>
                 <div style="display: inline-flex; gap: 8px; flex-wrap: wrap; justify-content: center;">
                   <button type="button" class="btn btn-primary" id="btn-empty-upload">
@@ -297,8 +417,7 @@
               <div class="roster-footer-bar">
                 <span id="roster-summary-text">0 accounts saved</span>
                 <span>
-                  Tip: Each tab keeps its own isolated Ulinc session &amp; auto-signs into
-                  <code>https://ulinc.co/login</code>
+                  Click an account's <strong>Team / Private</strong> pill anytime to share it with teammates or make it private
                 </span>
               </div>
             </div>
@@ -368,7 +487,7 @@
               <div class="webview-deck" id="ulinc-deck"></div>
             </div>
 
-            <!-- Draggable Resizer (defaults to 66.67% / 33.33%; double-click to snap back to 2/3 : 1/3) -->
+            <!-- Draggable Resizer (defaults to 66.67% / 33.33%) -->
             <div
               class="split-resizer"
               id="split-resizer"
@@ -527,7 +646,11 @@
               <label for="new-user-tag">Group / Pod (optional)</label>
               <input type="text" id="new-user-tag" maxlength="80" placeholder="Pod A" />
             </div>
-            <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px;">
+            <label class="checkbox-field-row">
+              <input type="checkbox" id="new-user-shared" checked />
+              <span>Share with approved teammates (Team Roster) &mdash; uncheck to keep private</span>
+            </label>
+            <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px;">
               <button type="button" class="btn" id="btn-cancel-add-user">Cancel</button>
               <button type="submit" class="btn btn-primary">Save Account</button>
             </div>
@@ -535,7 +658,47 @@
         </div>
       </div>
 
-      <!-- MODAL 3: Quick Snippets & Text Blaze Companion -->
+      <!-- MODAL 3: Admin Team Allowlist Manager -->
+      <div class="modal-backdrop" id="team-modal" hidden>
+        <div class="modal-panel modal-wide" role="dialog" aria-modal="true" aria-labelledby="team-modal-title">
+          <div class="modal-header">
+            <h2 id="team-modal-title">Team Access &amp; Approved Emails</h2>
+            <button type="button" class="icon-action-btn" id="btn-close-team" aria-label="Close">✕</button>
+          </div>
+          <div class="modal-body">
+            <p style="margin: 0 0 12px; font-size: 12.5px; color: var(--text-secondary);">
+              Only Google accounts listed below can sign in past the Login Page. Approved teammates automatically see
+              <strong>Team Shared</strong> accounts while keeping their own <strong>My Personal</strong> accounts private.
+            </p>
+
+            <form class="team-add-row" id="team-add-form">
+              <input
+                type="email"
+                id="team-email-input"
+                class="prefill-input"
+                style="height: 34px; flex: 1.4;"
+                placeholder="teammate@company.com"
+                required
+              />
+              <input
+                type="text"
+                id="team-label-input"
+                class="prefill-input"
+                style="height: 34px; flex: 1;"
+                placeholder="Name / role (optional)"
+                maxlength="120"
+              />
+              <button type="submit" class="btn btn-primary" style="height: 34px;">
+                Approve Email
+              </button>
+            </form>
+
+            <div class="team-member-list" id="team-member-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL 4: Quick Snippets & Text Blaze Companion -->
       <div class="modal-backdrop" id="snippets-modal" hidden>
         <div
           class="modal-panel modal-wide"
@@ -574,10 +737,10 @@
           </div>
         </div>
       </div>
-
-      <!-- Toast Feedback Stack -->
-      <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
     </div>
+
+    <!-- Toast Feedback Stack -->
+    <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
     <script src="/bundle.js"></script>
   </body>
