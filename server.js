@@ -565,6 +565,19 @@ app.post('/api/ulinc/:accountId/clear-session', express.json({ limit: '32kb' }),
   return res.json({ ok: true });
 });
 
+function isSafeUlincEntryPath(urlPath) {
+  const p = String(urlPath || '').trim();
+  if (!p || !p.startsWith('/')) return false;
+  if (
+    /^\/(login|logout|support|help|faq|chat|widget|livewire|api|forgot-password|reset-password|register|terms|privacy|assets|storage)\b/i.test(
+      p
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
 app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), async (req, res) => {
   const caller = await verifyApprovedBearer(req);
   if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
@@ -593,7 +606,11 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
 
   try {
     if (!forceReset && Object.keys(sessionState.jar).length > 0) {
-      const checkUrl = `${ULINC_ORIGIN}${sessionState.lastUrl && sessionState.lastUrl !== '/login' ? sessionState.lastUrl : '/'}`;
+      const safeCachedPath = isSafeUlincEntryPath(sessionState.lastUrl) ? sessionState.lastUrl : '/';
+      if (safeCachedPath !== sessionState.lastUrl) {
+        sessionState.lastUrl = safeCachedPath;
+      }
+      const checkUrl = `${ULINC_ORIGIN}${safeCachedPath}`;
       const checkRes = await fetch(checkUrl, {
         method: 'GET',
         redirect: 'manual',
@@ -616,12 +633,11 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
         if (!hasUlincLoginForm(checkHtml)) {
           sessionState.authenticated = true;
           await persistAccountSessionNow(accountId, sessionState);
-          const entryPath = sessionState.lastUrl && sessionState.lastUrl !== '/login' ? sessionState.lastUrl : '/';
           return res.json({
             state: 'authenticated',
             cached: true,
-            upstreamUrl: `${ULINC_ORIGIN}${entryPath}`,
-            entryUrl: toProxyPath(accountId, entryPath)
+            upstreamUrl: `${ULINC_ORIGIN}${safeCachedPath}`,
+            entryUrl: toProxyPath(accountId, safeCachedPath)
           });
         }
       } else if (checkRes.status >= 300 && checkRes.status < 400) {
@@ -885,11 +901,14 @@ async function handleUlincProxyRequest(req, res, accountId, upstreamPathWithQuer
     const cookiesChanged = mergeSetCookies(sessionState.jar, extractSetCookies(upstreamRes));
 
     const contentType = String(upstreamRes.headers.get('content-type') || '');
+    const isAjaxOrSubresource =
+      Boolean(req.headers['x-requested-with']) || req.headers['sec-fetch-dest'] === 'empty';
     if (
       req.method === 'GET' &&
       upstreamRes.status === 200 &&
       contentType.includes('text/html') &&
-      !cleanRel.startsWith('/login')
+      !isAjaxOrSubresource &&
+      isSafeUlincEntryPath(cleanRel)
     ) {
       sessionState.lastUrl = cleanRel;
       schedulePersistAccountSession(accountId, sessionState);
