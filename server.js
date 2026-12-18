@@ -482,7 +482,7 @@ function rewriteHtmlForAccount(html, accountId) {
   const shim = buildInjectedProxyShim(accountId);
   if (/<head[^>]*>/i.test(out)) {
     out = out.replace(/<head[^>]*>/i, (match) => `${match}${shim}`);
-  } else {
+  } else if (/<html[^>]*>/i.test(out) || /<body[^>]*>/i.test(out)) {
     out = shim + out;
   }
 
@@ -568,6 +568,8 @@ app.post('/api/ulinc/:accountId/clear-session', express.json({ limit: '32kb' }),
 function isSafeUlincEntryPath(urlPath) {
   const p = String(urlPath || '').trim();
   if (!p || !p.startsWith('/')) return false;
+  // Never restore query-string action/AJAX URLs (e.g. ?do=campaigns&act=change_status or ?act=contact_info)
+  if (p.includes('?')) return false;
   if (
     /^\/(login|logout|support|help|faq|chat|widget|livewire|api|forgot-password|reset-password|register|terms|privacy|assets|storage)\b/i.test(
       p
