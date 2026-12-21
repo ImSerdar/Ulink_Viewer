@@ -1237,10 +1237,10 @@ function createCalendlySlotContent(acct, tab) {
   const iframe = document.createElement('iframe');
   iframe.src = targetUrl;
   iframe.title = `${acct.name} Calendly`;
-  // Allow full Calendly booking functionality while blocking top-window redirects after confirmation
+  // Allow full Calendly booking functionality while blocking both top-window redirects and external popup tabs
   iframe.setAttribute(
     'sandbox',
-    'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals'
+    'allow-scripts allow-same-origin allow-forms allow-modals'
   );
   tab.calFrame = iframe;
   tab.calSlot.appendChild(iframe);
