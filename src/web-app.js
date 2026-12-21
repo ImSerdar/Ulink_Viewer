@@ -185,6 +185,7 @@ const dom = {
   btnUlincBack: document.getElementById('btn-ulinc-back'),
   btnUlincForward: document.getElementById('btn-ulinc-forward'),
   btnUlincReload: document.getElementById('btn-ulinc-reload'),
+  btnUlincInbox: document.getElementById('btn-ulinc-inbox'),
   activeUlincDot: document.getElementById('active-ulinc-dot'),
   activeUlincUrl: document.getElementById('active-ulinc-url'),
   activeUlincBadge: document.getElementById('active-ulinc-badge'),
@@ -1395,6 +1396,7 @@ async function startTabSession(accountId, forceReset = false) {
       tab.status = 'ready';
       tab.statusText = 'Signed in';
       tab.currentUrl = data.upstreamUrl || 'https://ulinc.co/';
+      tab.inboxEntryUrl = data.inboxEntryUrl || data.entryUrl || '';
       mountProxiedUlincFrame(acct, tab, data.entryUrl);
       finishQueueInFlight(accountId, Boolean(data.cached));
     } else {
@@ -2239,6 +2241,21 @@ function bindEvents() {
       } catch (_) {}
     }
     if (state.activeTabId) startTabSession(state.activeTabId, false);
+  });
+
+  dom.btnUlincInbox.addEventListener('click', () => {
+    const id = state.activeTabId;
+    const tab = state.tabs.get(id);
+    if (!tab) return;
+    if (tab.inboxEntryUrl && tab.ulincFrame) {
+      if (tab.loadingOverlay) {
+        tab.loadingOverlay.hidden = false;
+        tab.loadingLabel.textContent = 'Opening Ulinc Inbox…';
+      }
+      tab.ulincFrame.src = tab.inboxEntryUrl;
+    } else if (id) {
+      startTabSession(id, false);
+    }
   });
 
   dom.btnReloginActive.addEventListener('click', () => {

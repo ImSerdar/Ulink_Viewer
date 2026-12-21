@@ -218,6 +218,7 @@ async function loadAccountSessionState(accountId, accountOwnerId) {
   let jar = {};
   let authenticated = false;
   let lastUrl = '/';
+  let inboxUrl = '';
 
   try {
     const snap = await adminDb.collection('ulincSessions').doc(accountId).get();
@@ -227,6 +228,7 @@ async function loadAccountSessionState(accountId, accountOwnerId) {
         jar = JSON.parse(data.cookiesJson);
         authenticated = Boolean(data.authenticated);
         lastUrl = data.lastUrl || '/';
+        inboxUrl = data.inboxUrl || '';
       }
     }
   } catch (err) {
@@ -238,6 +240,7 @@ async function loadAccountSessionState(accountId, accountOwnerId) {
     jar,
     authenticated,
     lastUrl,
+    inboxUrl,
     dirtyTimer: null
   };
   sessionJarCache.set(accountId, state);
@@ -259,6 +262,7 @@ async function persistAccountSessionNow(accountId, sessionState) {
         cookiesJson: JSON.stringify(sessionState.jar || {}),
         authenticated: Boolean(sessionState.authenticated),
         lastUrl: String(sessionState.lastUrl || '/').slice(0, 2000),
+        inboxUrl: String(sessionState.inboxUrl || '').slice(0, 2000),
         updatedAt: Date.now()
       });
   } catch (err) {
@@ -580,6 +584,84 @@ function isSafeUlincEntryPath(urlPath) {
   return true;
 }
 
+function extractInboxPathFromHtml(html) {
+  const str = String(html || '');
+  if (!str) return '';
+
+  // Match anchor tags whose visible text is "Inbox" (e.g. Ulinc top nav bar)
+  const anchorRegex = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let match;
+  while ((match = anchorRegex.exec(str)) !== null) {
+    const rawHref = String(match[1] || '').trim();
+    const innerText = String(match[2] || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (/^inbox(?:\s*\(\d+\)|\s+\d+)?$/i.test(innerText)) {
+      try {
+        const parsed = new URL(rawHref, ULINC_ORIGIN);
+        if (parsed.origin === ULINC_ORIGIN && isSafeUlincEntryPath(parsed.pathname)) {
+          return parsed.pathname;
+        }
+      } catch (_) {}
+    }
+  }
+
+  // Fallback: look for any Ulinc link path ending in /inbox or /inbox/
+  const pathFallback = str.match(/href=["']((?:https?:\/\/ulinc\.co)?\/[0-9]+\/inbox\/?)["']/i);
+  if (pathFallback && pathFallback[1]) {
+    try {
+      const parsed = new URL(pathFallback[1], ULINC_ORIGIN);
+      if (parsed.origin === ULINC_ORIGIN && isSafeUlincEntryPath(parsed.pathname)) {
+        return parsed.pathname;
+      }
+    } catch (_) {}
+  }
+
+  return '';
+}
+
+async function discoverInboxPath(sessionState, fallbackPath, prefetchedHtml) {
+  if (sessionState.inboxUrl && isSafeUlincEntryPath(sessionState.inboxUrl)) {
+    return sessionState.inboxUrl;
+  }
+
+  if (prefetchedHtml) {
+    const found = extractInboxPathFromHtml(prefetchedHtml);
+    if (found) {
+      sessionState.inboxUrl = found;
+      return found;
+    }
+  }
+
+  const probePath = isSafeUlincEntryPath(fallbackPath) ? fallbackPath : '/';
+  try {
+    const probeRes = await fetch(`${ULINC_ORIGIN}${probePath}`, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        Cookie: serializeCookieJar(sessionState.jar)
+      }
+    });
+    mergeSetCookies(sessionState.jar, extractSetCookies(probeRes));
+    if (probeRes.status === 200) {
+      const html = await probeRes.text();
+      const found = extractInboxPathFromHtml(html);
+      if (found) {
+        sessionState.inboxUrl = found;
+        return found;
+      }
+    }
+  } catch (_) {
+    // non-fatal; fall back to dashboard path
+  }
+
+  return probePath;
+}
+
 app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), async (req, res) => {
   const caller = await verifyApprovedBearer(req);
   if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
@@ -608,7 +690,12 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
 
   try {
     if (!forceReset && Object.keys(sessionState.jar).length > 0) {
-      const safeCachedPath = isSafeUlincEntryPath(sessionState.lastUrl) ? sessionState.lastUrl : '/';
+      const safeCachedPath =
+        sessionState.inboxUrl && isSafeUlincEntryPath(sessionState.inboxUrl)
+          ? sessionState.inboxUrl
+          : isSafeUlincEntryPath(sessionState.lastUrl)
+            ? sessionState.lastUrl
+            : '/';
       if (safeCachedPath !== sessionState.lastUrl) {
         sessionState.lastUrl = safeCachedPath;
       }
@@ -634,12 +721,15 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
         const checkHtml = await checkRes.text();
         if (!hasUlincLoginForm(checkHtml)) {
           sessionState.authenticated = true;
+          const inboxPath = await discoverInboxPath(sessionState, safeCachedPath, checkHtml);
+          sessionState.lastUrl = inboxPath;
           await persistAccountSessionNow(accountId, sessionState);
           return res.json({
             state: 'authenticated',
             cached: true,
-            upstreamUrl: `${ULINC_ORIGIN}${safeCachedPath}`,
-            entryUrl: toProxyPath(accountId, safeCachedPath)
+            upstreamUrl: `${ULINC_ORIGIN}${inboxPath}`,
+            entryUrl: toProxyPath(accountId, inboxPath),
+            inboxEntryUrl: toProxyPath(accountId, inboxPath)
           });
         }
       } else if (checkRes.status >= 300 && checkRes.status < 400) {
@@ -647,13 +737,15 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
         const parsedLoc = new URL(loc, ULINC_ORIGIN);
         if (!parsedLoc.pathname.startsWith('/login')) {
           sessionState.authenticated = true;
-          sessionState.lastUrl = `${parsedLoc.pathname}${parsedLoc.search}`;
+          const inboxPath = await discoverInboxPath(sessionState, parsedLoc.pathname, '');
+          sessionState.lastUrl = inboxPath;
           await persistAccountSessionNow(accountId, sessionState);
           return res.json({
             state: 'authenticated',
             cached: true,
-            upstreamUrl: parsedLoc.toString(),
-            entryUrl: toProxyPath(accountId, sessionState.lastUrl)
+            upstreamUrl: `${ULINC_ORIGIN}${inboxPath}`,
+            entryUrl: toProxyPath(accountId, inboxPath),
+            inboxEntryUrl: toProxyPath(accountId, inboxPath)
           });
         }
       }
@@ -681,13 +773,15 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
       const parsedLoc = new URL(loc, ULINC_ORIGIN);
       if (!parsedLoc.pathname.startsWith('/login')) {
         sessionState.authenticated = true;
-        sessionState.lastUrl = `${parsedLoc.pathname}${parsedLoc.search}`;
+        const inboxPath = await discoverInboxPath(sessionState, parsedLoc.pathname, '');
+        sessionState.lastUrl = inboxPath;
         await persistAccountSessionNow(accountId, sessionState);
         return res.json({
           state: 'authenticated',
           cached: true,
-          upstreamUrl: parsedLoc.toString(),
-          entryUrl: toProxyPath(accountId, sessionState.lastUrl)
+          upstreamUrl: `${ULINC_ORIGIN}${inboxPath}`,
+          entryUrl: toProxyPath(accountId, inboxPath),
+          inboxEntryUrl: toProxyPath(accountId, inboxPath)
         });
       }
     }
@@ -761,26 +855,30 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
       }
 
       sessionState.authenticated = true;
-      sessionState.lastUrl = `${parsedLoc.pathname}${parsedLoc.search}`;
+      const inboxPath = await discoverInboxPath(sessionState, parsedLoc.pathname, '');
+      sessionState.lastUrl = inboxPath;
       await persistAccountSessionNow(accountId, sessionState);
       return res.json({
         state: 'authenticated',
         cached: false,
-        upstreamUrl: parsedLoc.toString(),
-        entryUrl: toProxyPath(accountId, sessionState.lastUrl)
+        upstreamUrl: `${ULINC_ORIGIN}${inboxPath}`,
+        entryUrl: toProxyPath(accountId, inboxPath),
+        inboxEntryUrl: toProxyPath(accountId, inboxPath)
       });
     }
 
     const postBody = await postRes.text();
     if (!hasUlincLoginForm(postBody) && postRes.status === 200) {
       sessionState.authenticated = true;
-      sessionState.lastUrl = '/';
+      const inboxPath = await discoverInboxPath(sessionState, '/', postBody);
+      sessionState.lastUrl = inboxPath;
       await persistAccountSessionNow(accountId, sessionState);
       return res.json({
         state: 'authenticated',
         cached: false,
-        upstreamUrl: `${ULINC_ORIGIN}/`,
-        entryUrl: toProxyPath(accountId, '/')
+        upstreamUrl: `${ULINC_ORIGIN}${inboxPath}`,
+        entryUrl: toProxyPath(accountId, inboxPath),
+        inboxEntryUrl: toProxyPath(accountId, inboxPath)
       });
     }
 
