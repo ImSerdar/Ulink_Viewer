@@ -200,6 +200,7 @@ const dom = {
   activeCalendlyUrl: document.getElementById('active-calendly-url'),
   btnCopyCalendly: document.getElementById('btn-copy-calendly'),
   copyCalendlyLabel: document.getElementById('copy-calendly-label'),
+  btnReloadCalendly: document.getElementById('btn-reload-calendly'),
   btnOpenCalendlyExt: document.getElementById('btn-open-calendly-ext'),
   btnResetRatio: document.getElementById('btn-reset-ratio'),
   btnCollapseCalendly: document.getElementById('btn-collapse-calendly'),
@@ -1236,6 +1237,11 @@ function createCalendlySlotContent(acct, tab) {
   const iframe = document.createElement('iframe');
   iframe.src = targetUrl;
   iframe.title = `${acct.name} Calendly`;
+  // Allow full Calendly booking functionality while blocking top-window redirects after confirmation
+  iframe.setAttribute(
+    'sandbox',
+    'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals'
+  );
   tab.calFrame = iframe;
   tab.calSlot.appendChild(iframe);
 }
@@ -2277,6 +2283,15 @@ function bindEvents() {
 
   // Right 1/3 Calendly Toolbar Controls
   dom.btnCopyCalendly.addEventListener('click', copyActiveCalendlyLink);
+  dom.btnReloadCalendly.addEventListener('click', () => {
+    const id = state.activeTabId;
+    const acct = getAccountById(id);
+    const tab = state.tabs.get(id);
+    if (!acct || !tab) return;
+    createCalendlySlotContent(acct, tab);
+    updateActivePaneToolbar();
+    showToast(`Reset ${acct.name}'s Calendly to booking page`);
+  });
   dom.btnOpenCalendlyExt.addEventListener('click', () => {
     const acct = getAccountById(state.activeTabId);
     const tab = state.tabs.get(state.activeTabId);
