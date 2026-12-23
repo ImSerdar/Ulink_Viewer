@@ -394,16 +394,43 @@ function buildInjectedProxyShim(accountId) {
     if (rw !== rawAction) form.setAttribute("action", rw);
   }, true);
 
+  function findInboxAnchor() {
+    var links = document.querySelectorAll("a[href]");
+    var fallback = null;
+    for (var i = 0; i < links.length; i++) {
+      var a = links[i];
+      var txt = (a.textContent || "").replace(/\\s+/g, " ").trim();
+      var rawHref = a.getAttribute("href") || "";
+      if (/^inbox(?:\\s*[\\(\\[]?\\d+\\+?[\\)\\]]?)?$/i.test(txt)) {
+        return a;
+      }
+      if (!fallback && /\\/inbox(?:\\/|\\?|$)/i.test(rawHref)) {
+        fallback = a;
+      }
+    }
+    return fallback;
+  }
+
+  function getInboxProxyHref() {
+    var a = findInboxAnchor();
+    if (!a) return "";
+    var rawHref = a.getAttribute("href") || "";
+    if (!rawHref || rawHref === "#") return "";
+    return rewriteUrl(rawHref);
+  }
+
   function reportNav() {
     try {
       var rel = window.location.pathname;
       if (rel.startsWith(PREFIX)) rel = rel.slice(PREFIX.length) || "/";
       var upstreamUrl = ULINC_ORIGIN + rel + window.location.search;
       var hasLogin = Boolean(document.querySelector('input[name="password"]') && document.querySelector('input[name="email"]'));
+      var inboxHref = hasLogin ? "" : getInboxProxyHref();
       window.parent.postMessage({
         type: "ulink:nav",
         accountId: ACCOUNT_ID,
         upstreamUrl: upstreamUrl,
+        inboxHref: inboxHref,
         isLoginPage: hasLogin,
         title: document.title || ""
       }, window.location.origin);
@@ -415,6 +442,7 @@ function buildInjectedProxyShim(accountId) {
   } else {
     reportNav();
   }
+  window.addEventListener("load", reportNav);
 
   window.__ulinkSnippetsMap = window.__ulinkSnippetsMap || {};
 
@@ -447,6 +475,14 @@ function buildInjectedProxyShim(accountId) {
     } else if (e.data.type === "ulink:insert-text" && typeof e.data.text === "string") {
       var ok = insertTextIntoFocused(e.data.text);
       window.parent.postMessage({ type: "ulink:insert-ack", accountId: ACCOUNT_ID, inserted: ok }, window.location.origin);
+    } else if (e.data.type === "ulink:go-inbox") {
+      var inboxHref = getInboxProxyHref();
+      if (inboxHref) {
+        window.location.href = inboxHref;
+      } else {
+        var anchor = findInboxAnchor();
+        if (anchor) anchor.click();
+      }
     }
   });
 

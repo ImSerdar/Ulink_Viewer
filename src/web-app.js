@@ -1850,6 +1850,24 @@ function bindEvents() {
       if (state.activeTabId === e.data.accountId) {
         dom.activeUlincUrl.textContent = tab.currentUrl;
       }
+
+      if (e.data.inboxHref) {
+        tab.inboxEntryUrl = e.data.inboxHref;
+        if (!tab.autoRedirectedToInbox && !e.data.isLoginPage && tab.ulincFrame) {
+          tab.autoRedirectedToInbox = true;
+          try {
+            const currentPath = new URL(tab.ulincFrame.contentWindow.location.href).pathname +
+              new URL(tab.ulincFrame.contentWindow.location.href).search;
+            const targetUrl = new URL(e.data.inboxHref, window.location.origin);
+            const targetPath = targetUrl.pathname + targetUrl.search;
+            if (currentPath !== targetPath) {
+              tab.ulincFrame.src = e.data.inboxHref;
+            }
+          } catch (_) {
+            tab.ulincFrame.src = e.data.inboxHref;
+          }
+        }
+      }
     }
   });
 
@@ -2259,6 +2277,8 @@ function bindEvents() {
         tab.loadingLabel.textContent = 'Opening Ulinc Inbox…';
       }
       tab.ulincFrame.src = tab.inboxEntryUrl;
+    } else if (tab.ulincFrame && tab.ulincFrame.contentWindow) {
+      tab.ulincFrame.contentWindow.postMessage({ type: 'ulink:go-inbox' }, window.location.origin);
     } else if (id) {
       startTabSession(id, false);
     }
