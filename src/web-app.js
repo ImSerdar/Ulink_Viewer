@@ -2769,6 +2769,9 @@ async function pollUlincWebhooks(silent = false) {
   dom.btnPollWebhooks.disabled = true;
   dom.pollBtnLabel.textContent = 'Checking…';
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 50000);
+
   try {
     const idToken = await user.getIdToken();
     const res = await fetch('/api/automation/poll', {
@@ -2778,7 +2781,8 @@ async function pollUlincWebhooks(silent = false) {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`
       },
-      body: '{}'
+      body: '{}',
+      signal: controller.signal
     });
     const data = await res.json();
     if (!res.ok) {
@@ -2789,7 +2793,14 @@ async function pollUlincWebhooks(silent = false) {
     if (data.polledAccounts === 0) {
       if (!silent) showToast(data.message || 'Add a Ulinc New Message webhook URL on a Roster row first.');
     } else if (data.newItems > 0) {
-      showToast(`Drafted ${data.newItems} new AI repl${data.newItems === 1 ? 'y' : 'ies'} for approval!`, 'success');
+      const moreMsg =
+        data.remainingPending > 0
+          ? ` (${data.remainingPending} more queued — click Check again to load the next batch.)`
+          : '';
+      showToast(
+        `Drafted ${data.newItems} new AI repl${data.newItems === 1 ? 'y' : 'ies'} for approval!${moreMsg}`,
+        'success'
+      );
     } else if (!silent) {
       showToast(`Checked ${data.polledAccounts} client webhook${data.polledAccounts === 1 ? '' : 's'} — no new messages.`);
     }
@@ -2798,8 +2809,15 @@ async function pollUlincWebhooks(silent = false) {
       showToast(data.errors[0], 'error');
     }
   } catch (err) {
-    if (!silent) showToast(`Webhook poll failed: ${err.message}`, 'error');
+    if (!silent) {
+      const msg =
+        err.name === 'AbortError'
+          ? 'Checking messages timed out after 50s. Please try again.'
+          : `Webhook poll failed: ${err.message}`;
+      showToast(msg, 'error');
+    }
   } finally {
+    clearTimeout(timeoutId);
     dom.btnPollWebhooks.disabled = false;
     dom.pollBtnLabel.textContent = 'Check New Messages';
   }
