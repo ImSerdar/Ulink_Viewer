@@ -81,12 +81,19 @@ const state = {
 
   unsubOwnedRoster: null,
   unsubSharedRoster: null,
+  unsubOwnedQueue: null,
+  unsubSharedQueue: null,
   unsubPrefs: null,
   unsubTeam: null,
 
   ownedMap: new Map(),
   sharedMap: new Map(),
   roster: [],
+  ownedQueueMap: new Map(),
+  sharedQueueMap: new Map(),
+  queueItems: [],
+  queueStatusFilter: 'pending',
+  autoPollInterval: null,
   teamMembers: [],
 
   settings: {
@@ -237,6 +244,28 @@ const dom = {
   btnAddSnippet: document.getElementById('btn-add-snippet'),
   snippetList: document.getElementById('snippet-list'),
 
+  btnToggleQueue: document.getElementById('btn-toggle-queue'),
+  queueCountPill: document.getElementById('queue-count-pill'),
+  queueLayer: document.getElementById('queue-layer'),
+  chkAutoPoll5m: document.getElementById('chk-auto-poll-5m'),
+  btnPollWebhooks: document.getElementById('btn-poll-webhooks'),
+  pollBtnLabel: document.getElementById('poll-btn-label'),
+  queueStatusFilterGroup: document.getElementById('queue-status-filter'),
+  qcountPending: document.getElementById('qcount-pending'),
+  qcountSent: document.getElementById('qcount-sent'),
+  qcountDismissed: document.getElementById('qcount-dismissed'),
+  approvalQueueList: document.getElementById('approval-queue-list'),
+
+  webhooksModal: document.getElementById('webhooks-modal'),
+  btnCloseWebhooks: document.getElementById('btn-close-webhooks'),
+  btnCancelWebhooks: document.getElementById('btn-cancel-webhooks'),
+  webhooksForm: document.getElementById('webhooks-form'),
+  webhooksAccountName: document.getElementById('webhooks-account-name'),
+  webhooksAccountId: document.getElementById('webhooks-account-id'),
+  whNewMessage: document.getElementById('wh-new-message'),
+  whConversation: document.getElementById('wh-conversation'),
+  whCustomMessage: document.getElementById('wh-custom-message'),
+
   toastStack: document.getElementById('toast-stack')
 };
 
@@ -312,6 +341,10 @@ function sanitizeAccountPayload(raw, ownerId) {
   const tag = String(raw.tag || '').trim().slice(0, 80);
   const active = raw.active !== false;
   const isShared = Boolean(raw.isShared);
+  const cleanUrl = (u) => {
+    const s = String(u || '').trim().slice(0, 2048);
+    return /^https?:\/\/.+/i.test(s) ? s : '';
+  };
 
   return {
     valid: true,
@@ -323,7 +356,10 @@ function sanitizeAccountPayload(raw, ownerId) {
       code,
       calendar,
       tag,
-      active
+      active,
+      webhookNewMessage: cleanUrl(raw.webhookNewMessage),
+      webhookConversation: cleanUrl(raw.webhookConversation),
+      webhookCustomMessage: cleanUrl(raw.webhookCustomMessage)
     }
   };
 }
@@ -425,6 +461,14 @@ function cleanupSubscriptions() {
     state.unsubSharedRoster();
     state.unsubSharedRoster = null;
   }
+  if (state.unsubOwnedQueue) {
+    state.unsubOwnedQueue();
+    state.unsubOwnedQueue = null;
+  }
+  if (state.unsubSharedQueue) {
+    state.unsubSharedQueue();
+    state.unsubSharedQueue = null;
+  }
   if (state.unsubPrefs) {
     state.unsubPrefs();
     state.unsubPrefs = null;
@@ -435,6 +479,18 @@ function cleanupSubscriptions() {
   }
   state.ownedMap.clear();
   state.sharedMap.clear();
+  state.ownedQueueMap.clear();
+  state.sharedQueueMap.clear();
+}
+
+function rebuildMergedQueue() {
+  const merged = new Map();
+  for (const [id, item] of state.sharedQueueMap.entries()) merged.set(id, item);
+  for (const [id, item] of state.ownedQueueMap.entries()) merged.set(id, item);
+  const items = Array.from(merged.values());
+  items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  state.queueItems = items;
+  renderApprovalQueue();
 }
 
 function rebuildMergedRoster() {
@@ -469,6 +525,9 @@ function mapRosterDocSnap(docSnap) {
     calendar: d.calendar || '',
     tag: d.tag || '',
     active: d.active !== false,
+    webhookNewMessage: d.webhookNewMessage || '',
+    webhookConversation: d.webhookConversation || '',
+    webhookCustomMessage: d.webhookCustomMessage || '',
     createdAtMs: d.createdAt && typeof d.createdAt.toMillis === 'function' ? d.createdAt.toMillis() : 0
   };
 }
@@ -508,6 +567,41 @@ function attachAuthenticatedListeners(user, isAdmin) {
     (err) => {
       if (String(err && err.message).includes('Missing or insufficient permissions')) {
         handleFirestoreError(err, OperationType.LIST, 'rosterAccounts');
+      }
+    }
+  );
+
+  // 2b. Approval Queue listeners (owned + team shared)
+  const ownedQueueQ = query(collection(db, 'approvalQueue'), where('ownerId', '==', user.uid));
+  state.unsubOwnedQueue = onSnapshot(
+    ownedQueueQ,
+    (snapshot) => {
+      state.ownedQueueMap.clear();
+      snapshot.forEach((docSnap) => {
+        state.ownedQueueMap.set(docSnap.id, { id: docSnap.id, ...docSnap.data() });
+      });
+      rebuildMergedQueue();
+    },
+    (err) => {
+      if (String(err && err.message).includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.LIST, 'approvalQueue');
+      }
+    }
+  );
+
+  const sharedQueueQ = query(collection(db, 'approvalQueue'), where('isShared', '==', true));
+  state.unsubSharedQueue = onSnapshot(
+    sharedQueueQ,
+    (snapshot) => {
+      state.sharedQueueMap.clear();
+      snapshot.forEach((docSnap) => {
+        state.sharedQueueMap.set(docSnap.id, { id: docSnap.id, ...docSnap.data() });
+      });
+      rebuildMergedQueue();
+    },
+    (err) => {
+      if (String(err && err.message).includes('Missing or insufficient permissions')) {
+        handleFirestoreError(err, OperationType.LIST, 'approvalQueue');
       }
     }
   );
@@ -741,13 +835,15 @@ async function deleteAccountDoc(accountId) {
 
 function setViewMode(mode) {
   state.viewMode = mode;
+  dom.rosterLayer.classList.toggle('is-hidden', mode !== 'roster');
+  dom.queueLayer.classList.toggle('is-hidden', mode !== 'queue');
+  dom.btnToggleRoster.classList.toggle('is-active', mode === 'roster');
+  dom.btnToggleQueue.classList.toggle('is-active', mode === 'queue');
+
   if (mode === 'roster') {
-    dom.rosterLayer.classList.remove('is-hidden');
-    dom.btnToggleRoster.classList.add('is-active');
     renderRosterTable();
-  } else {
-    dom.rosterLayer.classList.add('is-hidden');
-    dom.btnToggleRoster.classList.remove('is-active');
+  } else if (mode === 'queue') {
+    renderApprovalQueue();
   }
 }
 
@@ -935,6 +1031,13 @@ function renderRosterTable() {
             ${getTabBadgeMarkup(acct.id)}
           </td>
           <td style="text-align: right; white-space: nowrap;">
+            <button
+              type="button"
+              class="icon-action-btn btn-config-webhooks ${acct.webhookNewMessage ? 'has-webhooks' : ''}"
+              title="${acct.webhookNewMessage ? 'Ulinc Webhooks configured — click to edit' : 'Configure Ulinc Webhooks for AI Queue'}"
+            >
+              ⚡
+            </button>
             <button
               type="button"
               class="icon-action-btn btn-open-single"
@@ -2217,6 +2320,8 @@ function bindEvents() {
       if (state.revealedRows.has(id)) state.revealedRows.delete(id);
       else state.revealedRows.add(id);
       renderRosterTable();
+    } else if (e.target.closest('.btn-config-webhooks')) {
+      openWebhooksModal(acct);
     } else if (e.target.closest('.btn-open-single')) {
       launchSelectedTabs(id);
     } else if (e.target.closest('.btn-clear-cookies')) {
@@ -2516,6 +2621,343 @@ function bindEvents() {
       if (!dom.snippetsModal.hidden) dom.snippetsModal.hidden = true;
       if (!dom.addUserModal.hidden) dom.addUserModal.hidden = true;
       if (!dom.teamModal.hidden) dom.teamModal.hidden = true;
+      if (!dom.webhooksModal.hidden) dom.webhooksModal.hidden = true;
+    }
+  });
+}
+
+// =========================================================================
+// AI Approval Queue & Per-Client Ulinc Webhooks
+// =========================================================================
+
+const RECEIVER_TIMEZONES = [
+  { id: 'America/New_York', label: 'Eastern (ET — New York)' },
+  { id: 'America/Toronto', label: 'Eastern (ET — Toronto)' },
+  { id: 'America/Chicago', label: 'Central (CT — Chicago)' },
+  { id: 'America/Denver', label: 'Mountain (MT — Denver)' },
+  { id: 'America/Phoenix', label: 'Arizona (MST — Phoenix)' },
+  { id: 'America/Los_Angeles', label: 'Pacific (PT — Los Angeles)' },
+  { id: 'America/Vancouver', label: 'Pacific (PT — Vancouver)' },
+  { id: 'Europe/London', label: 'UK (GMT/BST — London)' },
+  { id: 'Europe/Berlin', label: 'Central Europe (CET — Berlin)' },
+  { id: 'Australia/Sydney', label: 'Australia (AEST — Sydney)' }
+];
+
+function openWebhooksModal(acct) {
+  dom.webhooksAccountId.value = acct.id;
+  dom.webhooksAccountName.textContent = acct.name || acct.email;
+  dom.whNewMessage.value = acct.webhookNewMessage || '';
+  dom.whConversation.value = acct.webhookConversation || '';
+  dom.whCustomMessage.value = acct.webhookCustomMessage || '';
+  dom.webhooksModal.hidden = false;
+  setTimeout(() => dom.whNewMessage.focus(), 10);
+}
+
+function renderApprovalQueue() {
+  const pendingCount = state.queueItems.filter((i) => i.status === 'pending').length;
+  const sentCount = state.queueItems.filter((i) => i.status === 'sent').length;
+  const dismissedCount = state.queueItems.filter((i) => i.status === 'dismissed').length;
+
+  dom.queueCountPill.textContent = String(pendingCount);
+  dom.qcountPending.textContent = String(pendingCount);
+  dom.qcountSent.textContent = String(sentCount);
+  dom.qcountDismissed.textContent = String(dismissedCount);
+
+  const visible = state.queueItems.filter((i) => i.status === state.queueStatusFilter);
+
+  if (visible.length === 0) {
+    const configuredCount = state.roster.filter((a) => a.webhookNewMessage).length;
+    dom.approvalQueueList.innerHTML = `
+      <div class="empty-roster-state" style="padding: 36px 20px;">
+        <h3>No ${escapeHtml(state.queueStatusFilter)} AI drafts right now</h3>
+        <p>
+          ${
+            configuredCount > 0
+              ? `${configuredCount} client account${configuredCount === 1 ? '' : 's'} connected via Ulinc Webhooks. Click <strong>Check New Messages</strong> above to pull new replies and draft 2 live Calendly timeslots.`
+              : 'Go to <strong>Roster</strong> and click the <strong>⚡</strong> button on any client row to paste their Ulinc Webhook URLs, then click <strong>Check New Messages</strong>.'
+          }
+        </p>
+      </div>
+    `;
+    return;
+  }
+
+  dom.approvalQueueList.innerHTML = visible
+    .map((item) => {
+      let slots = [];
+      try {
+        slots = JSON.parse(item.slotsJson || '[]');
+      } catch (_) {}
+
+      const intentLabel = String(item.intent || 'other').replace(/_/g, ' ');
+      const intentClass = `intent-${escapeHtml(item.intent || 'other')}`;
+      const tzValue = item.receiverTimezone || 'America/New_York';
+      const tzOptions = RECEIVER_TIMEZONES.map(
+        (tz) =>
+          `<option value="${escapeHtml(tz.id)}" ${tz.id === tzValue ? 'selected' : ''}>${escapeHtml(tz.label)}</option>`
+      ).join('');
+      const hasCustomTz = !RECEIVER_TIMEZONES.some((tz) => tz.id === tzValue);
+      const extraTzOption = hasCustomTz
+        ? `<option value="${escapeHtml(tzValue)}" selected>${escapeHtml(tzValue)}</option>`
+        : '';
+
+      const slotsMarkup =
+        slots.length > 0
+          ? slots.map((s) => `<span class="slot-chip">📅 ${escapeHtml(s.label)}</span>`).join('')
+          : '<span style="font-size: 11.5px; color: var(--text-muted);">No live Calendly slots fetched yet</span>';
+
+      return `
+        <article class="queue-card" data-qitem-id="${escapeHtml(item.id)}">
+          <div class="queue-card-header">
+            <div class="queue-card-meta">
+              <strong style="font-size: 13.5px;">${escapeHtml(item.prospectName)}</strong>
+              <span style="font-size: 12px; color: var(--text-muted);">via <strong>${escapeHtml(item.accountName)}</strong></span>
+              ${item.prospectLocation ? `<span class="kbd-hint">${escapeHtml(item.prospectLocation)}</span>` : ''}
+              <span class="intent-badge ${intentClass}">${escapeHtml(intentLabel)}</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <label style="font-size: 11.5px; color: var(--text-muted);">Receiver TZ:</label>
+              <select class="queue-tz-select" aria-label="Receiver timezone">
+                ${extraTzOption}${tzOptions}
+              </select>
+              <button type="button" class="btn btn-sm btn-refresh-slots" title="Re-fetch 2 live Calendly timeslots in this receiver timezone">
+                Refresh 2 Times
+              </button>
+            </div>
+          </div>
+
+          ${item.summary ? `<div style="font-size: 12px; color: var(--text-secondary);">AI Summary: ${escapeHtml(item.summary)}</div>` : ''}
+
+          <div class="queue-prospect-msg">${escapeHtml(item.latestMessage)}</div>
+
+          <div class="queue-slots-row">
+            <span style="font-weight: 600; color: var(--text-secondary);">Live Calendly Slots:</span>
+            ${slotsMarkup}
+          </div>
+
+          <textarea class="queue-draft-textarea" ${item.status === 'sent' ? 'readonly' : ''}>${escapeHtml(item.draftMessage)}</textarea>
+
+          <div class="queue-card-actions">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              ${
+                item.status === 'pending'
+                  ? `<button type="button" class="btn btn-sm btn-primary btn-approve-send">Approve &amp; Send via Ulinc</button>`
+                  : item.status === 'sent'
+                    ? `<span class="row-status-badge badge-ready">Sent by ${escapeHtml(item.approvedByEmail || 'team')}</span>`
+                    : `<span class="row-status-badge badge-idle">Dismissed</span>`
+              }
+              <button type="button" class="btn btn-sm btn-open-queue-tab">Open Tab &amp; Calendly</button>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              ${
+                item.status === 'pending'
+                  ? `<button type="button" class="btn btn-sm btn-ghost btn-dismiss-queue">Dismiss</button>`
+                  : `<button type="button" class="btn btn-sm btn-ghost btn-restore-queue">Move to Pending</button>`
+              }
+            </div>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+}
+
+async function pollUlincWebhooks(silent = false) {
+  const user = auth.currentUser;
+  if (!user || !state.isApproved) return;
+
+  dom.btnPollWebhooks.disabled = true;
+  dom.pollBtnLabel.textContent = 'Checking…';
+
+  try {
+    const idToken = await user.getIdToken();
+    const res = await fetch('/api/automation/poll', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: '{}'
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (!silent) showToast(data.error || 'Could not poll Ulinc webhooks.', 'error');
+      return;
+    }
+
+    if (data.polledAccounts === 0) {
+      if (!silent) showToast(data.message || 'Add a Ulinc New Message webhook URL on a Roster row first.');
+    } else if (data.newItems > 0) {
+      showToast(`Drafted ${data.newItems} new AI repl${data.newItems === 1 ? 'y' : 'ies'} for approval!`, 'success');
+    } else if (!silent) {
+      showToast(`Checked ${data.polledAccounts} client webhook${data.polledAccounts === 1 ? '' : 's'} — no new messages.`);
+    }
+
+    if (Array.isArray(data.errors) && data.errors.length > 0 && !silent) {
+      showToast(data.errors[0], 'error');
+    }
+  } catch (err) {
+    if (!silent) showToast(`Webhook poll failed: ${err.message}`, 'error');
+  } finally {
+    dom.btnPollWebhooks.disabled = false;
+    dom.pollBtnLabel.textContent = 'Check New Messages';
+  }
+}
+
+function bindAutomationEvents() {
+  dom.btnToggleQueue.addEventListener('click', () => {
+    if (state.viewMode === 'queue' && state.tabOrder.length > 0) {
+      setViewMode('workspace');
+    } else {
+      setViewMode('queue');
+    }
+  });
+
+  dom.btnPollWebhooks.addEventListener('click', () => pollUlincWebhooks(false));
+
+  dom.chkAutoPoll5m.addEventListener('change', () => {
+    clearInterval(state.autoPollInterval);
+    state.autoPollInterval = null;
+    if (dom.chkAutoPoll5m.checked) {
+      state.autoPollInterval = setInterval(() => pollUlincWebhooks(true), 5 * 60 * 1000);
+      showToast('Auto-checking webhooks every 5 minutes while this tab stays open.');
+    }
+  });
+
+  dom.queueStatusFilterGroup.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-qstatus]');
+    if (!btn) return;
+    state.queueStatusFilter = btn.dataset.qstatus;
+    dom.queueStatusFilterGroup.querySelectorAll('.scope-seg-btn').forEach((el) => {
+      el.classList.toggle('is-active', el === btn);
+    });
+    renderApprovalQueue();
+  });
+
+  // Webhooks Modal
+  const closeWebhooksModal = () => {
+    dom.webhooksModal.hidden = true;
+  };
+  dom.btnCloseWebhooks.addEventListener('click', closeWebhooksModal);
+  dom.btnCancelWebhooks.addEventListener('click', closeWebhooksModal);
+  dom.webhooksModal.addEventListener('click', (e) => {
+    if (e.target === dom.webhooksModal) closeWebhooksModal();
+  });
+
+  dom.webhooksForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const accountId = dom.webhooksAccountId.value;
+    if (!accountId) return;
+    await updateAccountFields(accountId, {
+      webhookNewMessage: dom.whNewMessage.value.trim(),
+      webhookConversation: dom.whConversation.value.trim(),
+      webhookCustomMessage: dom.whCustomMessage.value.trim()
+    });
+    closeWebhooksModal();
+    showToast('Saved Ulinc webhook URLs!', 'success');
+  });
+
+  // Queue Card Actions (Approve & Send, Refresh 2 Times in Receiver TZ, Open Tab, Dismiss)
+  dom.approvalQueueList.addEventListener('click', async (e) => {
+    const card = e.target.closest('.queue-card[data-qitem-id]');
+    if (!card) return;
+    const itemId = card.dataset.qitemId;
+    const item = state.queueItems.find((i) => i.id === itemId);
+    if (!item) return;
+
+    if (e.target.closest('.btn-refresh-slots')) {
+      const btn = e.target.closest('.btn-refresh-slots');
+      const tzSelect = card.querySelector('.queue-tz-select');
+      const selectedTz = tzSelect ? tzSelect.value : item.receiverTimezone;
+      btn.disabled = true;
+      btn.textContent = 'Refreshing…';
+      try {
+        const idToken = await auth.currentUser.getIdToken();
+        const res = await fetch(`/api/automation/queue/${encodeURIComponent(itemId)}/refresh`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`
+          },
+          body: JSON.stringify({ receiverTimezone: selectedTz })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Could not refresh slots.', 'error');
+        } else if (data.calendlyError) {
+          showToast(data.calendlyError, 'error');
+        } else {
+          showToast(`Updated 2 Calendly timeslots in ${data.receiverTimezone}!`, 'success');
+        }
+      } catch (err) {
+        showToast(`Refresh failed: ${err.message}`, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Refresh 2 Times';
+      }
+    } else if (e.target.closest('.btn-approve-send')) {
+      const btn = e.target.closest('.btn-approve-send');
+      const textarea = card.querySelector('.queue-draft-textarea');
+      const finalMsg = textarea ? textarea.value.trim() : item.draftMessage;
+      if (!finalMsg) {
+        showToast('Reply message cannot be empty.', 'error');
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = 'Sending…';
+      try {
+        const idToken = await auth.currentUser.getIdToken();
+        const res = await fetch(`/api/automation/queue/${encodeURIComponent(itemId)}/approve`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`
+          },
+          body: JSON.stringify({ message: finalMsg })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Could not send message via Ulinc webhook.', 'error');
+          btn.disabled = false;
+          btn.textContent = 'Approve & Send via Ulinc';
+        } else {
+          showToast(`Sent approved reply to ${item.prospectName}!`, 'success');
+        }
+      } catch (err) {
+        showToast(`Send failed: ${err.message}`, 'error');
+        btn.disabled = false;
+        btn.textContent = 'Approve & Send via Ulinc';
+      }
+    } else if (e.target.closest('.btn-open-queue-tab')) {
+      await launchSelectedTabs(item.accountId);
+      const tab = state.tabs.get(item.accountId);
+      const acct = getAccountById(item.accountId);
+      if (tab && acct && (item.prospectName || item.prospectEmail)) {
+        tab.prospect = { name: item.prospectName || '', email: item.prospectEmail || '' };
+        createCalendlySlotContent(acct, tab);
+        updateActivePaneToolbar();
+      }
+    } else if (e.target.closest('.btn-dismiss-queue')) {
+      await updateDoc(doc(db, 'approvalQueue', itemId), {
+        status: 'dismissed',
+        updatedAt: Date.now()
+      }).catch((err) => {
+        if (String(err && err.message).includes('Missing or insufficient permissions')) {
+          handleFirestoreError(err, OperationType.UPDATE, `approvalQueue/${itemId}`);
+        }
+      });
+    } else if (e.target.closest('.btn-restore-queue')) {
+      await updateDoc(doc(db, 'approvalQueue', itemId), {
+        status: 'pending',
+        updatedAt: Date.now()
+      }).catch((err) => {
+        if (String(err && err.message).includes('Missing or insufficient permissions')) {
+          handleFirestoreError(err, OperationType.UPDATE, `approvalQueue/${itemId}`);
+        }
+      });
     }
   });
 }
@@ -2527,6 +2969,7 @@ function bindEvents() {
 applySplitSettings();
 initSplitResizer();
 bindEvents();
+bindAutomationEvents();
 setLoginGateScreen('loading');
 
 onAuthStateChanged(auth, async (user) => {

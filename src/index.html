@@ -142,6 +142,16 @@
           <span class="roster-count-pill" id="roster-count-pill">0</span>
         </button>
 
+        <button
+          type="button"
+          class="brand-switch"
+          id="btn-toggle-queue"
+          title="Open AI Reply Approval Queue (Ulinc Webhooks + Live Calendly 2-Times)"
+        >
+          <span>AI Queue</span>
+          <span class="roster-count-pill" id="queue-count-pill">0</span>
+        </button>
+
         <div class="chrome-divider" aria-hidden="true"></div>
 
         <nav class="tab-strip" id="account-tab-strip" aria-label="Active User Tabs">
@@ -620,6 +630,105 @@
             </div>
           </div>
         </section>
+        <!-- LAYER 3: AI Reply Approval Queue (Ulinc Webhooks + Receiver-TZ Calendly 2-Times) -->
+        <section class="roster-layer is-hidden" id="queue-layer" aria-label="AI Reply Approval Queue">
+          <div class="roster-container">
+            <div class="roster-header">
+              <div class="roster-title-group">
+                <h2>AI Reply Approval Queue</h2>
+                <p class="roster-subtitle">
+                  Polls your Ulinc <strong>New message</strong> webhooks, reads the full conversation, fetches
+                  <strong>2 live Calendly timeslots in the receiver's timezone</strong>, and drafts replies for your
+                  1-click approval.
+                </p>
+              </div>
+
+              <div class="roster-cta-group">
+                <label class="checkbox-field-row" style="margin: 0; font-size: 12px;">
+                  <input type="checkbox" id="chk-auto-poll-5m" />
+                  <span>Auto-check every 5 min while open</span>
+                </label>
+
+                <button type="button" class="btn btn-primary" id="btn-poll-webhooks">
+                  <span id="poll-btn-label">Check New Messages</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="roster-table-card" style="padding: 14px 16px;">
+              <div class="queue-filter-bar">
+                <div class="scope-segmented" id="queue-status-filter" role="tablist">
+                  <button type="button" class="scope-seg-btn is-active" data-qstatus="pending">
+                    Pending (<span id="qcount-pending">0</span>)
+                  </button>
+                  <button type="button" class="scope-seg-btn" data-qstatus="sent">
+                    Sent (<span id="qcount-sent">0</span>)
+                  </button>
+                  <button type="button" class="scope-seg-btn" data-qstatus="dismissed">
+                    Dismissed (<span id="qcount-dismissed">0</span>)
+                  </button>
+                </div>
+                <span style="font-size: 12px; color: var(--text-muted);">
+                  Tip: Click the <strong>⚡</strong> button on any Roster row to paste its Ulinc webhook URLs
+                </span>
+              </div>
+
+              <div class="approval-queue-list" id="approval-queue-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- MODAL 5: Per-Client Ulinc Webhooks Configuration -->
+        <div class="modal-backdrop" id="webhooks-modal" hidden>
+          <div class="modal-panel modal-wide" role="dialog" aria-modal="true" aria-labelledby="webhooks-modal-title">
+            <div class="modal-header">
+              <h2 id="webhooks-modal-title">Ulinc Webhooks Setup</h2>
+              <button type="button" class="icon-action-btn" id="btn-close-webhooks" aria-label="Close">✕</button>
+            </div>
+            <form class="modal-body add-user-form" id="webhooks-form">
+              <p style="margin: 0 0 6px; font-size: 12.5px; color: var(--text-secondary);">
+                In Ulinc, go to <strong>Accounts → Settings → Webhooks (Zapier integration)</strong> for
+                <strong id="webhooks-account-name">this client</strong>, activate the triggers, and paste the URLs below
+                (no Zapier account required):
+              </p>
+              <input type="hidden" id="webhooks-account-id" />
+              <div class="form-field">
+                <label for="wh-new-message">1. New Message Webhook URL (Retrieve Poll)</label>
+                <input
+                  type="url"
+                  id="wh-new-message"
+                  maxlength="2048"
+                  placeholder="https://ulinc.co/..."
+                  style="font-family: var(--font-mono); font-size: 12px;"
+                />
+              </div>
+              <div class="form-field">
+                <label for="wh-conversation">2. Complete Conversation Webhook URL (optional — gives AI full context)</label>
+                <input
+                  type="url"
+                  id="wh-conversation"
+                  maxlength="2048"
+                  placeholder="https://ulinc.co/..."
+                  style="font-family: var(--font-mono); font-size: 12px;"
+                />
+              </div>
+              <div class="form-field">
+                <label for="wh-custom-message">3. Custom Message Webhook URL (sends approved replies)</label>
+                <input
+                  type="url"
+                  id="wh-custom-message"
+                  maxlength="2048"
+                  placeholder="https://ulinc.co/..."
+                  style="font-family: var(--font-mono); font-size: 12px;"
+                />
+              </div>
+              <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px;">
+                <button type="button" class="btn" id="btn-cancel-webhooks">Cancel</button>
+                <button type="submit" class="btn btn-primary">Save Webhooks</button>
+              </div>
+            </form>
+          </div>
+        </div>
       </main>
 
       <!-- Fullscreen transparent drag shield during splitter drag -->

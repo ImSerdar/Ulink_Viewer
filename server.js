@@ -6,6 +6,7 @@ const express = require('express');
 const admin = require('firebase-admin');
 const { getFirestore } = require('firebase-admin/firestore');
 const firebaseConfig = require('./firebase-applet-config.json');
+const automation = require('./lib/automation-engine');
 
 const ULINC_ORIGIN = 'https://ulinc.co';
 const ADMIN_EMAIL = 'serdaralkan95@gmail.com';
@@ -932,6 +933,291 @@ app.post('/api/ulinc/:accountId/autologin', express.json({ limit: '64kb' }), asy
       state: 'error',
       error: `Failed reaching ulinc.co: ${err.message}`
     });
+  }
+});
+
+// =========================================================================
+// AI Automation: Ulinc Webhooks + Live Calendly (Receiver TZ) + OpenRouter
+// =========================================================================
+
+async function listAuthorizedAccountsForCaller(uid) {
+  const [ownedSnap, sharedSnap] = await Promise.all([
+    adminDb.collection('rosterAccounts').where('ownerId', '==', uid).get(),
+    adminDb.collection('rosterAccounts').where('isShared', '==', true).get()
+  ]);
+  const map = new Map();
+  sharedSnap.forEach((d) => map.set(d.id, { id: d.id, ...d.data() }));
+  ownedSnap.forEach((d) => map.set(d.id, { id: d.id, ...d.data() }));
+  return Array.from(map.values());
+}
+
+async function fetchCompleteConversation(webhookConversationUrl, contactId) {
+  if (!webhookConversationUrl || !contactId) return '';
+  try {
+    const res = await fetch(webhookConversationUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ contact_id: contactId })
+    });
+    if (!res.ok) return '';
+    const text = await res.text();
+    try {
+      return automation.formatConversationPayload(JSON.parse(text), '');
+    } catch (_) {
+      return text.trim();
+    }
+  } catch (_) {
+    return '';
+  }
+}
+
+app.post('/api/automation/poll', express.json({ limit: '64kb' }), async (req, res) => {
+  const caller = await verifyApprovedBearer(req);
+  if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
+
+  const openRouterKey = process.env.OPENROUTER_API_KEY || '';
+  const requestedAccountId = req.body && req.body.accountId ? String(req.body.accountId) : '';
+
+  try {
+    const allAccounts = await listAuthorizedAccountsForCaller(caller.uid);
+    const targetAccounts = allAccounts.filter((acct) => {
+      if (requestedAccountId && acct.id !== requestedAccountId) return false;
+      return Boolean(acct.webhookNewMessage && /^https?:\/\//i.test(acct.webhookNewMessage));
+    });
+
+    if (targetAccounts.length === 0) {
+      return res.json({
+        ok: true,
+        polledAccounts: 0,
+        newItems: 0,
+        message: 'No accounts have a Ulinc "New message" webhook URL configured yet.'
+      });
+    }
+
+    let newItems = 0;
+    const errors = [];
+
+    for (const acct of targetAccounts) {
+      try {
+        const pollRes = await fetch(acct.webhookNewMessage, {
+          method: 'GET',
+          headers: { Accept: 'application/json', 'User-Agent': BROWSER_UA }
+        });
+
+        if (!pollRes.ok) {
+          errors.push(`${acct.name}: webhook returned HTTP ${pollRes.status}`);
+          continue;
+        }
+
+        const rawText = await pollRes.text();
+        let parsedJson = null;
+        try {
+          parsedJson = JSON.parse(rawText);
+        } catch (_) {
+          continue;
+        }
+
+        const messages = automation.normalizeUlincPollPayload(parsedJson);
+        for (const msg of messages) {
+          const itemId = sha256Hex(`${acct.id}::${msg.contactId}::${msg.message.slice(0, 120)}`).slice(0, 28);
+          const docRef = adminDb.collection('approvalQueue').doc(itemId);
+          const existing = await docRef.get();
+          if (existing.exists) continue;
+
+          const conversationText =
+            (await fetchCompleteConversation(acct.webhookConversation, msg.contactId)) || msg.message;
+
+          let receiverTimezone = automation.inferReceiverTimezone({
+            explicitTimezone: msg.explicitTz,
+            location: msg.location,
+            messageText: conversationText
+          });
+
+          let calResult = await automation.fetchCalendlyTwoSlots(acct.calendar, receiverTimezone);
+          receiverTimezone = calResult.timezone || receiverTimezone;
+
+          let ai = await automation.classifyAndDraftWithOpenRouter({
+            apiKey: openRouterKey,
+            clientName: acct.name,
+            prospectName: msg.prospectName,
+            prospectLocation: msg.location,
+            receiverTimezone,
+            calendlyUrl: acct.calendar || '',
+            slots: calResult.slots,
+            latestMessage: msg.message,
+            conversationText
+          });
+
+          // If AI inferred a more specific receiver timezone from the conversation, re-format the 2 slots & draft in that timezone
+          if (
+            ai.detectedTimezone &&
+            ai.detectedTimezone !== receiverTimezone &&
+            automation.isValidIanaTimezone(ai.detectedTimezone)
+          ) {
+            receiverTimezone = ai.detectedTimezone;
+            calResult = await automation.fetchCalendlyTwoSlots(acct.calendar, receiverTimezone);
+            ai = await automation.classifyAndDraftWithOpenRouter({
+              apiKey: openRouterKey,
+              clientName: acct.name,
+              prospectName: msg.prospectName,
+              prospectLocation: msg.location,
+              receiverTimezone,
+              calendlyUrl: acct.calendar || '',
+              slots: calResult.slots,
+              latestMessage: msg.message,
+              conversationText
+            });
+          }
+
+          const now = Date.now();
+          await docRef.set({
+            ownerId: acct.ownerId,
+            isShared: Boolean(acct.isShared),
+            accountId: acct.id,
+            accountName: String(acct.name || '').slice(0, 160),
+            contactId: msg.contactId.slice(0, 128),
+            prospectName: msg.prospectName.slice(0, 160),
+            prospectEmail: msg.prospectEmail.slice(0, 320),
+            prospectLocation: msg.location.slice(0, 200),
+            receiverTimezone: receiverTimezone.slice(0, 80),
+            latestMessage: msg.message.slice(0, 4000),
+            conversationText: conversationText.slice(0, 12000),
+            intent: ai.intent,
+            summary: ai.summary.slice(0, 320),
+            slotsJson: JSON.stringify(calResult.slots || []).slice(0, 2000),
+            draftMessage: ai.draftMessage.slice(0, 2500),
+            status: 'pending',
+            approvedByEmail: '',
+            createdAt: now,
+            updatedAt: now
+          });
+          newItems++;
+        }
+      } catch (err) {
+        errors.push(`${acct.name}: ${err.message}`);
+      }
+    }
+
+    return res.json({
+      ok: true,
+      polledAccounts: targetAccounts.length,
+      newItems,
+      errors
+    });
+  } catch (err) {
+    console.error('Automation poll error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/automation/queue/:itemId/refresh', express.json({ limit: '64kb' }), async (req, res) => {
+  const caller = await verifyApprovedBearer(req);
+  if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
+
+  const { itemId } = req.params;
+  const requestedTz = req.body && req.body.receiverTimezone ? String(req.body.receiverTimezone).trim() : '';
+
+  const docRef = adminDb.collection('approvalQueue').doc(itemId);
+  const snap = await docRef.get();
+  if (!snap.exists) return res.status(404).json({ error: 'Queue item not found' });
+
+  const item = snap.data();
+  if (item.ownerId !== caller.uid && item.isShared !== true) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const account = await getAuthorizedAccount(item.accountId, caller.uid, true);
+  if (!account) return res.status(404).json({ error: 'Associated roster account not found' });
+
+  const receiverTimezone = automation.isValidIanaTimezone(requestedTz)
+    ? requestedTz
+    : item.receiverTimezone || 'America/New_York';
+
+  const calResult = await automation.fetchCalendlyTwoSlots(account.calendar, receiverTimezone);
+  const ai = await automation.classifyAndDraftWithOpenRouter({
+    apiKey: process.env.OPENROUTER_API_KEY || '',
+    clientName: account.name,
+    prospectName: item.prospectName,
+    prospectLocation: item.prospectLocation,
+    receiverTimezone: calResult.timezone || receiverTimezone,
+    calendlyUrl: account.calendar || '',
+    slots: calResult.slots,
+    latestMessage: item.latestMessage,
+    conversationText: item.conversationText
+  });
+
+  await docRef.update({
+    receiverTimezone: (calResult.timezone || receiverTimezone).slice(0, 80),
+    slotsJson: JSON.stringify(calResult.slots || []).slice(0, 2000),
+    draftMessage: ai.draftMessage.slice(0, 2500),
+    summary: ai.summary.slice(0, 320),
+    updatedAt: Date.now()
+  });
+
+  return res.json({
+    ok: true,
+    receiverTimezone: calResult.timezone || receiverTimezone,
+    slots: calResult.slots,
+    draftMessage: ai.draftMessage,
+    calendlyError: calResult.error || ''
+  });
+});
+
+app.post('/api/automation/queue/:itemId/approve', express.json({ limit: '64kb' }), async (req, res) => {
+  const caller = await verifyApprovedBearer(req);
+  if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
+
+  const { itemId } = req.params;
+  const finalMessage = String((req.body && req.body.message) || '').trim();
+  if (!finalMessage) {
+    return res.status(400).json({ error: 'Message text cannot be empty.' });
+  }
+
+  const docRef = adminDb.collection('approvalQueue').doc(itemId);
+  const snap = await docRef.get();
+  if (!snap.exists) return res.status(404).json({ error: 'Queue item not found' });
+
+  const item = snap.data();
+  if (item.ownerId !== caller.uid && item.isShared !== true) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const account = await getAuthorizedAccount(item.accountId, caller.uid, true);
+  if (!account) return res.status(404).json({ error: 'Associated roster account not found' });
+
+  if (!account.webhookCustomMessage || !/^https?:\/\//i.test(account.webhookCustomMessage)) {
+    return res.status(400).json({
+      error: `No Ulinc "Custom message" webhook URL is configured for ${account.name}. Add it in Roster → Webhooks first.`
+    });
+  }
+
+  try {
+    const sendRes = await fetch(account.webhookCustomMessage, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        contact_id: item.contactId,
+        message: finalMessage
+      })
+    });
+
+    if (!sendRes.ok) {
+      const errTxt = await sendRes.text().catch(() => '');
+      return res.status(502).json({
+        error: `Ulinc Custom message webhook returned HTTP ${sendRes.status}: ${errTxt.slice(0, 140)}`
+      });
+    }
+
+    await docRef.update({
+      draftMessage: finalMessage.slice(0, 2500),
+      status: 'sent',
+      approvedByEmail: caller.email.slice(0, 320),
+      updatedAt: Date.now()
+    });
+
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(502).json({ error: `Failed calling Ulinc webhook: ${err.message}` });
   }
 });
 

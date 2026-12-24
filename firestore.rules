@@ -14,51 +14,68 @@ rules_version = '2';
 // Collection: rosterAccounts
 // Document ID: auto-generated Firestore ID ({accountId})
 // Fields:
-//   - ownerId:   string    (required, immutable, 1 <= size <= 128) - UID of creating user
-//   - isShared:  bool      (required) - true = Team Shared Roster, false = Personal Private Roster
-//   - name:      string    (required, 1 <= size <= 160) - Ulinc account display name
-//   - email:     string    (required, 5 <= size <= 320, valid email) - Ulinc login email
-//   - code:      string    (required, 0 <= size <= 256) - Ulinc login password/code
-//   - calendar:  string    (required, 0 <= size <= 2048, "" or http/https URL) - Calendly URL
-//   - tag:       string    (required, 0 <= size <= 80) - Group/Pod filter tag
-//   - active:    bool      (required) - Selected to launch in workspace tab strip
-//   - createdAt: timestamp (required, immutable, == request.time on create)
-//   - updatedAt: timestamp (required, == request.time on create/update)
+//   - ownerId:              string    (required, immutable, 1 <= size <= 128)
+//   - isShared:             bool      (required) - true = Team Shared, false = Personal Private
+//   - name:                 string    (required, 1 <= size <= 160)
+//   - email:                string    (required, 5 <= size <= 320, valid email)
+//   - code:                 string    (required, 0 <= size <= 256)
+//   - calendar:             string    (required, 0 <= size <= 2048, "" or http/https URL)
+//   - tag:                  string    (required, 0 <= size <= 80)
+//   - active:               bool      (required)
+//   - webhookNewMessage:    string    (optional, 0 <= size <= 2048, "" or http/https URL)
+//   - webhookConversation:  string    (optional, 0 <= size <= 2048, "" or http/https URL)
+//   - webhookCustomMessage: string    (optional, 0 <= size <= 2048, "" or http/https URL)
+//   - createdAt:            timestamp (required, immutable, == request.time on create)
+//   - updatedAt:            timestamp (required, == request.time on create/update)
+//
+// Collection: approvalQueue
+// Document ID: deterministic hash ({itemId}) created exclusively by server.js via Admin SDK
+// Fields:
+//   - ownerId:          string (required, immutable, 1 <= size <= 128)
+//   - isShared:         bool   (required, immutable)
+//   - accountId:        string (required, immutable, 1 <= size <= 128)
+//   - accountName:      string (required, immutable, 1 <= size <= 160)
+//   - contactId:        string (required, immutable, 1 <= size <= 128)
+//   - prospectName:     string (required, immutable, 1 <= size <= 160)
+//   - prospectEmail:    string (optional, immutable, 0 <= size <= 320)
+//   - prospectLocation: string (optional, immutable, 0 <= size <= 200)
+//   - receiverTimezone: string (required, immutable from client, 1 <= size <= 80)
+//   - latestMessage:    string (required, immutable, 1 <= size <= 4000)
+//   - conversationText: string (optional, immutable, 0 <= size <= 12000)
+//   - intent:           string (required, immutable, 1 <= size <= 40)
+//   - summary:          string (optional, immutable, 0 <= size <= 320)
+//   - slotsJson:        string (required, immutable from client, 2 <= size <= 2000)
+//   - draftMessage:     string (required, immutable from client, 0 <= size <= 2500)
+//   - status:           string (required, client-mutable only to 'pending' or 'dismissed')
+//   - approvedByEmail:  string (optional, immutable from client, 0 <= size <= 320)
+//   - createdAt:        number (required, immutable)
+//   - updatedAt:        number (required, > 0)
 //
 // Collection: workspacePrefs
 // Document ID: {userId} matching request.auth.uid
-// Fields:
-//   - ownerId:           string    (required, immutable, == userId, 1 <= size <= 128)
-//   - splitRatio:        number    (required, 0.35 <= value <= 0.85)
-//   - calendlyCollapsed: bool      (required)
-//   - staggerMs:         number    (required, 1500 <= value <= 15000)
-//   - snippetsJson:      string    (required, 2 <= size <= 16000) - JSON outreach snippets
-//   - updatedAt:         timestamp (required, == request.time on create/update)
 //
-// Collection: ulincSessions
-// Document ID: {accountId}
-//   Server-owned upstream ulinc.co cookie jars managed exclusively by server.js via Admin SDK.
-//
-// Collection: proxyTickets
-// Document ID: {ticketHash}
-//   Server-owned HttpOnly iframe proxy session tickets managed exclusively by server.js via Admin SDK.
+// Collection: ulincSessions & proxyTickets
+//   Server-owned collections managed exclusively by server.js via Admin SDK (client denied).
 //
 // ===============================================================
 // Access Matrix
 // ===============================================================
 // Collection: allowedMembers/{memberEmail}
-//   get:    workspace admin OR signed-in user checking strictly their own verified email doc
-//   list:   workspace admin only (prevents teammate email enumeration by non-admins)
-//   create: workspace admin only (addedByUid == request.auth.uid)
-//   update: workspace admin only -> mutable: [label]
-//   delete: workspace admin only
+//   get:    admin OR signed-in user checking strictly their own verified email doc
+//   list/create/update/delete: workspace admin only
 //
 // Collection: rosterAccounts/{accountId}
 //   get/list: approved team members only, where ownerId == request.auth.uid OR isShared == true
 //   create:   approved team members only (ownerId == request.auth.uid)
-//   update:   approved owner (or admin on shared doc) -> [isShared, name, email, code, calendar, tag, active, updatedAt];
-//             approved teammate on shared doc -> [name, email, code, calendar, tag, active, updatedAt]
+//   update:   approved owner (or admin on shared) -> all mutable fields;
+//             approved teammate on shared doc -> all mutable fields except isShared
 //   delete:   approved owner, or workspace admin on a shared team doc
+//
+// Collection: approvalQueue/{itemId}
+//   get/list: approved team members only, where ownerId == request.auth.uid OR isShared == true
+//   create:   server only (client denied)
+//   update:   approved owner or approved teammate on shared doc -> [status ('pending'|'dismissed'), updatedAt] only
+//   delete:   approved owner, or workspace admin on a shared doc
 //
 // Collection: workspacePrefs/{userId}
 //   get/list/create/update/delete: approved team member owning {userId}
@@ -138,7 +155,7 @@ service cloud.firestore {
 
     function isValidRosterAccount(data) {
       return hasRequiredFields(['ownerId', 'isShared', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'createdAt', 'updatedAt'])
-        && hasOnlyAllowedFields(['ownerId', 'isShared', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'isShared', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'webhookNewMessage', 'webhookConversation', 'webhookCustomMessage', 'createdAt', 'updatedAt'])
         && data.ownerId is string
         && data.ownerId.size() >= 1
         && data.ownerId.size() <= 128
@@ -153,8 +170,24 @@ service cloud.firestore {
         && data.tag is string
         && data.tag.size() <= 80
         && data.active is bool
+        && (!('webhookNewMessage' in data) || isValidOptionalUrl(data.webhookNewMessage))
+        && (!('webhookConversation' in data) || isValidOptionalUrl(data.webhookConversation))
+        && (!('webhookCustomMessage' in data) || isValidOptionalUrl(data.webhookCustomMessage))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidApprovalQueueClientUpdate(data) {
+      return hasOnlyAllowedFields([
+          'ownerId', 'isShared', 'accountId', 'accountName', 'contactId',
+          'prospectName', 'prospectEmail', 'prospectLocation', 'receiverTimezone',
+          'latestMessage', 'conversationText', 'intent', 'summary', 'slotsJson',
+          'draftMessage', 'status', 'approvedByEmail', 'createdAt', 'updatedAt'
+        ])
+        && data.status is string
+        && (data.status == 'pending' || data.status == 'dismissed')
+        && data.updatedAt is number
+        && data.updatedAt > 0;
     }
 
     function isValidWorkspacePrefs(data) {
@@ -211,6 +244,18 @@ service cloud.firestore {
           (resource.data.get('isShared', false) == true
             && areImmutableFieldsUnchanged(['ownerId', 'createdAt', 'isShared']))
         );
+      allow delete: if isApprovedMember()
+        && (resource.data.ownerId == request.auth.uid || (isAdmin() && resource.data.get('isShared', false) == true));
+    }
+
+    match /approvalQueue/{itemId} {
+      allow get, list: if isApprovedMember()
+        && (resource.data.ownerId == request.auth.uid || resource.data.isShared == true);
+      allow create: if false;
+      allow update: if isApprovedMember()
+        && (resource.data.ownerId == request.auth.uid || resource.data.get('isShared', false) == true)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && isValidApprovalQueueClientUpdate(request.resource.data);
       allow delete: if isApprovedMember()
         && (resource.data.ownerId == request.auth.uid || (isAdmin() && resource.data.get('isShared', false) == true));
     }
