@@ -348,6 +348,33 @@ function sanitizeAccountPayload(raw, ownerId) {
     return /^https?:\/\/.+/i.test(s) ? s : '';
   };
 
+  let linkedProfilesJson = '[]';
+  if (typeof raw.linkedProfilesJson === 'string' && raw.linkedProfilesJson.trim()) {
+    try {
+      const parsed = JSON.parse(raw.linkedProfilesJson);
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed
+          .filter((p) => p && typeof p === 'object')
+          .map((p, idx) => ({
+            id: String(p.id || `lp_${Date.now()}_${idx}`).slice(0, 80),
+            name: String(p.name || '').trim().slice(0, 120),
+            calendar: cleanUrl(RosterUtils.normalizeCalendarUrl(String(p.calendar || '').trim())),
+            webhookNewMessage: cleanUrl(p.webhookNewMessage),
+            webhookConversation: cleanUrl(p.webhookConversation),
+            webhookCustomMessage: cleanUrl(p.webhookCustomMessage)
+          }))
+          .filter(
+            (p) =>
+              p.name || p.calendar || p.webhookNewMessage || p.webhookConversation || p.webhookCustomMessage
+          );
+        const serialized = JSON.stringify(cleaned);
+        linkedProfilesJson = serialized.length <= 24000 ? serialized : '[]';
+      }
+    } catch (_) {
+      linkedProfilesJson = '[]';
+    }
+  }
+
   return {
     valid: true,
     docData: {
@@ -361,7 +388,8 @@ function sanitizeAccountPayload(raw, ownerId) {
       active,
       webhookNewMessage: cleanUrl(raw.webhookNewMessage),
       webhookConversation: cleanUrl(raw.webhookConversation),
-      webhookCustomMessage: cleanUrl(raw.webhookCustomMessage)
+      webhookCustomMessage: cleanUrl(raw.webhookCustomMessage),
+      linkedProfilesJson
     }
   };
 }
