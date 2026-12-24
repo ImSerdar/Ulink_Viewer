@@ -685,13 +685,17 @@
               <h2 id="webhooks-modal-title">Ulinc Webhooks Setup</h2>
               <button type="button" class="icon-action-btn" id="btn-close-webhooks" aria-label="Close">✕</button>
             </div>
-            <form class="modal-body add-user-form" id="webhooks-form">
+            <form class="modal-body add-user-form" id="webhooks-form" style="max-height: 75vh; overflow-y: auto;">
               <p style="margin: 0 0 6px; font-size: 12.5px; color: var(--text-secondary);">
                 In Ulinc, go to <strong>Accounts → Settings → Webhooks (Zapier integration)</strong> for
                 <strong id="webhooks-account-name">this client</strong>, activate the triggers, and paste the URLs below
                 (no Zapier account required):
               </p>
               <input type="hidden" id="webhooks-account-id" />
+              <div class="wh-section-header">
+                <span class="wh-section-title">Primary / Single Profile</span>
+                <span class="wh-section-hint">Leave blank if this login has multiple LinkedIn profiles below</span>
+              </div>
               <div class="form-field">
                 <label for="wh-new-message">1. New Message Webhook URL (Retrieve Poll)</label>
                 <input
@@ -722,6 +726,18 @@
                   style="font-family: var(--font-mono); font-size: 12px;"
                 />
               </div>
+
+              <div class="wh-linked-section">
+                <div class="wh-section-header">
+                  <div>
+                    <span class="wh-section-title">Linked LinkedIn Profiles</span>
+                    <span class="wh-section-hint">For Ulinc logins with multiple accounts under Accounts → Settings</span>
+                  </div>
+                  <button type="button" class="btn btn-sm" id="btn-add-linked-profile">+ Add Profile</button>
+                </div>
+                <div id="wh-linked-profiles-list" class="wh-linked-profiles-list"></div>
+              </div>
+
               <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px;">
                 <button type="button" class="btn" id="btn-cancel-webhooks">Cancel</button>
                 <button type="submit" class="btn btn-primary">Save Webhooks</button>

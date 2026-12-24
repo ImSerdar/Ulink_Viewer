@@ -155,7 +155,7 @@ service cloud.firestore {
 
     function isValidRosterAccount(data) {
       return hasRequiredFields(['ownerId', 'isShared', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'createdAt', 'updatedAt'])
-        && hasOnlyAllowedFields(['ownerId', 'isShared', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'webhookNewMessage', 'webhookConversation', 'webhookCustomMessage', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'isShared', 'name', 'email', 'code', 'calendar', 'tag', 'active', 'webhookNewMessage', 'webhookConversation', 'webhookCustomMessage', 'linkedProfilesJson', 'createdAt', 'updatedAt'])
         && data.ownerId is string
         && data.ownerId.size() >= 1
         && data.ownerId.size() <= 128
@@ -173,13 +173,14 @@ service cloud.firestore {
         && (!('webhookNewMessage' in data) || isValidOptionalUrl(data.webhookNewMessage))
         && (!('webhookConversation' in data) || isValidOptionalUrl(data.webhookConversation))
         && (!('webhookCustomMessage' in data) || isValidOptionalUrl(data.webhookCustomMessage))
+        && (!('linkedProfilesJson' in data) || (data.linkedProfilesJson is string && data.linkedProfilesJson.size() <= 24000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidApprovalQueueClientUpdate(data) {
       return hasOnlyAllowedFields([
-          'ownerId', 'isShared', 'accountId', 'accountName', 'contactId',
+          'ownerId', 'isShared', 'accountId', 'profileId', 'accountName', 'contactId',
           'prospectName', 'prospectEmail', 'prospectLocation', 'receiverTimezone',
           'latestMessage', 'conversationText', 'intent', 'summary', 'slotsJson',
           'draftMessage', 'status', 'approvedByEmail', 'createdAt', 'updatedAt'

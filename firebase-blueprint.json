@@ -87,6 +87,11 @@
           "description": "Optional Ulinc Custom message POST webhook URL.",
           "maxLength": 2048
         },
+        "linkedProfilesJson": {
+          "type": "string",
+          "description": "Optional JSON-serialized array of linked LinkedIn profiles under this Ulinc login (each with id, name, calendar, webhookNewMessage, webhookConversation, webhookCustomMessage).",
+          "maxLength": 24000
+        },
         "createdAt": {
           "type": "string",
           "description": "Creation server timestamp."
@@ -128,9 +133,14 @@
           "description": "Document ID of the associated RosterAccount.",
           "maxLength": 128
         },
+        "profileId": {
+          "type": "string",
+          "description": "Optional ID of a linked LinkedIn profile inside the parent RosterAccount (empty string for primary/single-profile accounts).",
+          "maxLength": 80
+        },
         "accountName": {
           "type": "string",
-          "description": "Display name of the client Ulinc account.",
+          "description": "Display name of the client Ulinc account or linked LinkedIn profile.",
           "maxLength": 160
         },
         "contactId": {

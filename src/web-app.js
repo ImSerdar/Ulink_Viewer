@@ -265,6 +265,8 @@ const dom = {
   whNewMessage: document.getElementById('wh-new-message'),
   whConversation: document.getElementById('wh-conversation'),
   whCustomMessage: document.getElementById('wh-custom-message'),
+  btnAddLinkedProfile: document.getElementById('btn-add-linked-profile'),
+  whLinkedProfilesList: document.getElementById('wh-linked-profiles-list'),
 
   toastStack: document.getElementById('toast-stack')
 };
@@ -513,8 +515,37 @@ function rebuildMergedRoster() {
   renderTabStrip();
 }
 
+function parseLinkedProfiles(rawJson) {
+  if (!rawJson || typeof rawJson !== 'string') return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((p) => p && typeof p === 'object')
+      .map((p, idx) => ({
+        id: String(p.id || `lp_${Date.now()}_${idx}`).slice(0, 80),
+        name: String(p.name || '').trim().slice(0, 120),
+        calendar: String(p.calendar || '').trim().slice(0, 2048),
+        webhookNewMessage: String(p.webhookNewMessage || '').trim().slice(0, 2048),
+        webhookConversation: String(p.webhookConversation || '').trim().slice(0, 2048),
+        webhookCustomMessage: String(p.webhookCustomMessage || '').trim().slice(0, 2048)
+      }));
+  } catch (_) {
+    return [];
+  }
+}
+
+function getAccountWebhookCount(acct) {
+  const primary = acct && acct.webhookNewMessage ? 1 : 0;
+  const linked = Array.isArray(acct && acct.linkedProfiles)
+    ? acct.linkedProfiles.filter((p) => p.webhookNewMessage).length
+    : 0;
+  return primary + linked;
+}
+
 function mapRosterDocSnap(docSnap) {
   const d = docSnap.data();
+  const linkedProfilesJson = typeof d.linkedProfilesJson === 'string' ? d.linkedProfilesJson : '[]';
   return {
     id: docSnap.id,
     ownerId: d.ownerId || '',
@@ -528,6 +559,8 @@ function mapRosterDocSnap(docSnap) {
     webhookNewMessage: d.webhookNewMessage || '',
     webhookConversation: d.webhookConversation || '',
     webhookCustomMessage: d.webhookCustomMessage || '',
+    linkedProfilesJson,
+    linkedProfiles: parseLinkedProfiles(linkedProfilesJson),
     createdAtMs: d.createdAt && typeof d.createdAt.toMillis === 'function' ? d.createdAt.toMillis() : 0
   };
 }
@@ -1033,10 +1066,14 @@ function renderRosterTable() {
           <td style="text-align: right; white-space: nowrap;">
             <button
               type="button"
-              class="icon-action-btn btn-config-webhooks ${acct.webhookNewMessage ? 'has-webhooks' : ''}"
-              title="${acct.webhookNewMessage ? 'Ulinc Webhooks configured — click to edit' : 'Configure Ulinc Webhooks for AI Queue'}"
+              class="icon-action-btn btn-config-webhooks ${getAccountWebhookCount(acct) > 0 ? 'has-webhooks' : ''}"
+              title="${
+                getAccountWebhookCount(acct) > 0
+                  ? `${getAccountWebhookCount(acct)} Ulinc webhook profile${getAccountWebhookCount(acct) === 1 ? '' : 's'} configured — click to edit`
+                  : 'Configure Ulinc Webhooks for AI Queue'
+              }"
             >
-              ⚡
+              ⚡${getAccountWebhookCount(acct) > 1 ? `<span style="font-size:10px;font-weight:700;margin-left:2px;">${getAccountWebhookCount(acct)}</span>` : ''}
             </button>
             <button
               type="button"
@@ -2643,12 +2680,99 @@ const RECEIVER_TIMEZONES = [
   { id: 'Australia/Sydney', label: 'Australia (AEST — Sydney)' }
 ];
 
+function renderLinkedProfilesEditor(profiles) {
+  if (!dom.whLinkedProfilesList) return;
+  if (!Array.isArray(profiles) || profiles.length === 0) {
+    dom.whLinkedProfilesList.innerHTML =
+      '<div class="wh-linked-empty">No linked profiles yet. Click <strong>+ Add Profile</strong> if this Ulinc login has multiple LinkedIn accounts.</div>';
+    return;
+  }
+
+  dom.whLinkedProfilesList.innerHTML = profiles
+    .map(
+      (p, idx) => `
+      <div class="wh-linked-profile-card" data-lp-id="${escapeHtml(p.id || `lp_${Date.now()}_${idx}`)}">
+        <div class="wh-linked-card-top">
+          <strong style="font-size: 12px;">Profile #${idx + 1}</strong>
+          <button type="button" class="btn btn-sm btn-ghost btn-remove-linked-profile">Remove</button>
+        </div>
+        <div class="wh-linked-grid">
+          <input
+            type="text"
+            class="lp-name"
+            maxlength="120"
+            placeholder="LinkedIn profile name (e.g. Andersan Luong)"
+            value="${escapeHtml(p.name || '')}"
+          />
+          <input
+            type="url"
+            class="lp-calendar mono"
+            maxlength="2048"
+            placeholder="Calendly URL (optional, defaults to row's link)"
+            value="${escapeHtml(p.calendar || '')}"
+          />
+          <input
+            type="url"
+            class="lp-wh-new mono span-2"
+            maxlength="2048"
+            placeholder="1. New Message Webhook URL (Retrieve Poll)"
+            value="${escapeHtml(p.webhookNewMessage || '')}"
+          />
+          <input
+            type="url"
+            class="lp-wh-conv mono span-2"
+            maxlength="2048"
+            placeholder="2. Complete Conversation Webhook URL (optional)"
+            value="${escapeHtml(p.webhookConversation || '')}"
+          />
+          <input
+            type="url"
+            class="lp-wh-custom mono span-2"
+            maxlength="2048"
+            placeholder="3. Custom Message Webhook URL (sends approved replies)"
+            value="${escapeHtml(p.webhookCustomMessage || '')}"
+          />
+        </div>
+      </div>
+    `
+    )
+    .join('');
+}
+
+function readLinkedProfilesFromEditor() {
+  if (!dom.whLinkedProfilesList) return [];
+  const cards = Array.from(dom.whLinkedProfilesList.querySelectorAll('.wh-linked-profile-card'));
+  const result = [];
+  for (const card of cards) {
+    const id = String(card.dataset.lpId || `lp_${Date.now()}_${result.length}`).slice(0, 80);
+    const name = String(card.querySelector('.lp-name')?.value || '').trim().slice(0, 120);
+    const calendar = String(card.querySelector('.lp-calendar')?.value || '').trim().slice(0, 2048);
+    const webhookNewMessage = String(card.querySelector('.lp-wh-new')?.value || '').trim().slice(0, 2048);
+    const webhookConversation = String(card.querySelector('.lp-wh-conv')?.value || '').trim().slice(0, 2048);
+    const webhookCustomMessage = String(card.querySelector('.lp-wh-custom')?.value || '').trim().slice(0, 2048);
+    // Skip completely empty rows
+    if (!name && !calendar && !webhookNewMessage && !webhookConversation && !webhookCustomMessage) {
+      continue;
+    }
+    result.push({
+      id,
+      name: name || `Profile ${result.length + 1}`,
+      calendar,
+      webhookNewMessage,
+      webhookConversation,
+      webhookCustomMessage
+    });
+  }
+  return result;
+}
+
 function openWebhooksModal(acct) {
   dom.webhooksAccountId.value = acct.id;
   dom.webhooksAccountName.textContent = acct.name || acct.email;
   dom.whNewMessage.value = acct.webhookNewMessage || '';
   dom.whConversation.value = acct.webhookConversation || '';
   dom.whCustomMessage.value = acct.webhookCustomMessage || '';
+  renderLinkedProfilesEditor(acct.linkedProfiles || []);
   dom.webhooksModal.hidden = false;
   setTimeout(() => dom.whNewMessage.focus(), 10);
 }
@@ -2666,14 +2790,14 @@ function renderApprovalQueue() {
   const visible = state.queueItems.filter((i) => i.status === state.queueStatusFilter);
 
   if (visible.length === 0) {
-    const configuredCount = state.roster.filter((a) => a.webhookNewMessage).length;
+    const configuredCount = state.roster.reduce((sum, a) => sum + getAccountWebhookCount(a), 0);
     dom.approvalQueueList.innerHTML = `
       <div class="empty-roster-state" style="padding: 36px 20px;">
         <h3>No ${escapeHtml(state.queueStatusFilter)} AI drafts right now</h3>
         <p>
           ${
             configuredCount > 0
-              ? `${configuredCount} client account${configuredCount === 1 ? '' : 's'} connected via Ulinc Webhooks. Click <strong>Check New Messages</strong> above to pull new replies and draft 2 live Calendly timeslots.`
+              ? `${configuredCount} client profile${configuredCount === 1 ? '' : 's'} connected via Ulinc Webhooks. Click <strong>Check New Messages</strong> above to pull new replies and draft 2 live Calendly timeslots.`
               : 'Go to <strong>Roster</strong> and click the <strong>⚡</strong> button on any client row to paste their Ulinc Webhook URLs, then click <strong>Check New Messages</strong>.'
           }
         </p>
@@ -2863,17 +2987,59 @@ function bindAutomationEvents() {
     if (e.target === dom.webhooksModal) closeWebhooksModal();
   });
 
+  if (dom.btnAddLinkedProfile) {
+    dom.btnAddLinkedProfile.addEventListener('click', () => {
+      const current = readLinkedProfilesFromEditor();
+      current.push({
+        id: `lp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: '',
+        calendar: '',
+        webhookNewMessage: '',
+        webhookConversation: '',
+        webhookCustomMessage: ''
+      });
+      renderLinkedProfilesEditor(current);
+      const inputs = dom.whLinkedProfilesList.querySelectorAll('.lp-name');
+      if (inputs.length > 0) inputs[inputs.length - 1].focus();
+    });
+  }
+
+  if (dom.whLinkedProfilesList) {
+    dom.whLinkedProfilesList.addEventListener('click', (e) => {
+      const removeBtn = e.target.closest('.btn-remove-linked-profile');
+      if (!removeBtn) return;
+      const card = removeBtn.closest('.wh-linked-profile-card');
+      if (card) {
+        const targetId = card.dataset.lpId;
+        const remaining = readLinkedProfilesFromEditor().filter((p) => p.id !== targetId);
+        renderLinkedProfilesEditor(remaining);
+      }
+    });
+  }
+
   dom.webhooksForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const accountId = dom.webhooksAccountId.value;
     if (!accountId) return;
+    const linkedProfiles = readLinkedProfilesFromEditor();
+    const linkedProfilesJson = JSON.stringify(linkedProfiles);
+    if (linkedProfilesJson.length > 24000) {
+      showToast('Too many linked profiles saved on one login (max 24 KB). Split across rows if needed.', 'error');
+      return;
+    }
     await updateAccountFields(accountId, {
       webhookNewMessage: dom.whNewMessage.value.trim(),
       webhookConversation: dom.whConversation.value.trim(),
-      webhookCustomMessage: dom.whCustomMessage.value.trim()
+      webhookCustomMessage: dom.whCustomMessage.value.trim(),
+      linkedProfilesJson
     });
     closeWebhooksModal();
-    showToast('Saved Ulinc webhook URLs!', 'success');
+    showToast(
+      linkedProfiles.length > 0
+        ? `Saved webhooks + ${linkedProfiles.length} linked profile${linkedProfiles.length === 1 ? '' : 's'}!`
+        : 'Saved Ulinc webhook URLs!',
+      'success'
+    );
   });
 
   // Queue Card Actions (Approve & Send, Refresh 2 Times in Receiver TZ, Open Tab, Dismiss)
@@ -2953,9 +3119,16 @@ function bindAutomationEvents() {
       await launchSelectedTabs(item.accountId);
       const tab = state.tabs.get(item.accountId);
       const acct = getAccountById(item.accountId);
-      if (tab && acct && (item.prospectName || item.prospectEmail)) {
-        tab.prospect = { name: item.prospectName || '', email: item.prospectEmail || '' };
-        createCalendlySlotContent(acct, tab);
+      if (tab && acct) {
+        const linked =
+          item.profileId && Array.isArray(acct.linkedProfiles)
+            ? acct.linkedProfiles.find((p) => p.id === item.profileId)
+            : null;
+        const effectiveAcct = linked && linked.calendar ? { ...acct, calendar: linked.calendar } : acct;
+        if (item.prospectName || item.prospectEmail) {
+          tab.prospect = { name: item.prospectName || '', email: item.prospectEmail || '' };
+        }
+        createCalendlySlotContent(effectiveAcct, tab);
         updateActivePaneToolbar();
       }
     } else if (e.target.closest('.btn-dismiss-queue')) {
