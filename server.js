@@ -8,6 +8,7 @@ const { getFirestore } = require('firebase-admin/firestore');
 const nodemailer = require('nodemailer');
 const firebaseConfig = require('./firebase-applet-config.json');
 const automation = require('./lib/automation-engine');
+const ulincInboxReader = require('./lib/ulinc-inbox-reader');
 
 const ULINC_ORIGIN = 'https://ulinc.co';
 const ADMIN_EMAIL = 'serdaralkan95@gmail.com';
@@ -1267,6 +1268,160 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
     } catch (err) {
       errors.push(`${target.displayName}: ${err.message}`);
       console.warn(`[automation/poll] ${target.displayName} error: ${err.message}`);
+    }
+  }
+
+  // Fallback / DM pass: Ulinc's "New message" webhook skips organic/imported LinkedIn DMs.
+  // For each account that has automation configured AND an authenticated ulincSessions jar,
+  // read unread threads directly from Union Inbox & per-profile /all/ pages.
+  const uniqueAccountsForInbox = Array.from(new Map(pollTargets.map((pt) => [pt.acct.id, pt.acct])).values());
+  for (const acct of uniqueAccountsForInbox) {
+    if (newItems >= MAX_NEW_ITEMS_PER_POLL) break;
+    try {
+      const sessSnap = await adminDb.collection('ulincSessions').doc(acct.id).get();
+      if (!sessSnap.exists) continue;
+      const sessData = sessSnap.data() || {};
+      if (!sessData.authenticated || !sessData.cookiesJson) continue;
+
+      let rawCookies = {};
+      try {
+        rawCookies = JSON.parse(sessData.cookiesJson);
+      } catch (_) {
+        continue;
+      }
+
+      const lastUrlIdMatch = String(sessData.lastUrl || '').match(/\/(\d{5,10})\//);
+      const profileAccountIds = lastUrlIdMatch ? [lastUrlIdMatch[1]] : [];
+
+      const inboxResult = await ulincInboxReader.fetchUnreadInboxMessages({
+        rawCookies,
+        maxThreads: Math.max(1, MAX_NEW_ITEMS_PER_POLL - newItems),
+        profileAccountIds
+      });
+
+      if (!inboxResult.ok) {
+        if (inboxResult.expired) {
+          console.log(`[automation/inbox] ${acct.name}: session expired, skipping DM scan`);
+        } else {
+          console.warn(`[automation/inbox] ${acct.name}: ${inboxResult.error}`);
+        }
+        continue;
+      }
+
+      console.log(
+        `[automation/inbox] ${acct.name}: unreadRows=${inboxResult.unreadCount || 0}, prospectDms=${inboxResult.messages.length}`
+      );
+
+      const linkedProfiles = parseLinkedProfiles(acct.linkedProfilesJson);
+
+      for (const msg of inboxResult.messages) {
+        // Match Ulinc profile name to a linked profile entry when possible
+        const pNameLower = String(msg.profileName || '').toLowerCase();
+        const acctEmailLower = String(acct.email || '').toLowerCase();
+        let matched = null;
+        if (linkedProfiles.length > 0) {
+          matched =
+            linkedProfiles.find((lp) => lp.name && pNameLower && pNameLower.includes(lp.name.toLowerCase())) ||
+            linkedProfiles.find((lp) => lp.name && pNameLower && lp.name.toLowerCase().includes(pNameLower.split('@')[0])) ||
+            (linkedProfiles.length === 1 && pNameLower === acctEmailLower ? linkedProfiles[0] : null);
+        }
+
+        const profileId = matched ? matched.id : '';
+        const displayName = matched
+          ? `${matched.name} (${acct.name || 'Linked'})`.slice(0, 160)
+          : msg.profileName && msg.profileName.toLowerCase() !== String(acct.name || '').toLowerCase()
+            ? `${msg.profileName} (${acct.name || 'Linked'})`.slice(0, 160)
+            : String(acct.name || '').slice(0, 160);
+        const calendarUrl = (matched && matched.calendar) || acct.calendar || '';
+
+        const itemKey = `${acct.id}::dm::${msg.ulincAccountId}::${msg.contactId}::${msg.message.slice(0, 120)}`;
+        const itemId = sha256Hex(itemKey).slice(0, 28);
+        const docRef = adminDb.collection('approvalQueue').doc(itemId);
+        const existing = await docRef.get();
+        if (existing.exists) continue;
+
+        if (newItems >= MAX_NEW_ITEMS_PER_POLL) {
+          remainingPending++;
+          continue;
+        }
+
+        const conversationText = msg.conversationText || msg.message;
+        let receiverTimezone = automation.inferReceiverTimezone({
+          location: msg.location,
+          messageText: conversationText
+        });
+
+        let calResult = await automation.fetchCalendlyTwoSlots(calendarUrl, receiverTimezone, calendlyCache);
+        receiverTimezone = calResult.timezone || receiverTimezone;
+
+        let ai = await automation.classifyAndDraftWithOpenRouter({
+          apiKey: openRouterKey,
+          clientName: displayName,
+          prospectName: msg.prospectName,
+          prospectLocation: msg.location,
+          receiverTimezone,
+          calendlyUrl: calendarUrl,
+          slots: calResult.slots,
+          latestMessage: msg.message,
+          conversationText
+        });
+
+        if (
+          ai.detectedTimezone &&
+          ai.detectedTimezone !== receiverTimezone &&
+          automation.isValidIanaTimezone(ai.detectedTimezone)
+        ) {
+          receiverTimezone = ai.detectedTimezone;
+          calResult = await automation.fetchCalendlyTwoSlots(calendarUrl, receiverTimezone, calendlyCache);
+          ai = await automation.classifyAndDraftWithOpenRouter({
+            apiKey: openRouterKey,
+            clientName: displayName,
+            prospectName: msg.prospectName,
+            prospectLocation: msg.location,
+            receiverTimezone,
+            calendlyUrl: calendarUrl,
+            slots: calResult.slots,
+            latestMessage: msg.message,
+            conversationText
+          });
+        }
+
+        const now = Date.now();
+        await docRef.set({
+          ownerId: acct.ownerId,
+          isShared: Boolean(acct.isShared),
+          accountId: acct.id,
+          profileId: profileId.slice(0, 80),
+          accountName: displayName.slice(0, 160),
+          contactId: msg.contactId.slice(0, 128),
+          prospectName: msg.prospectName.slice(0, 160),
+          prospectEmail: '',
+          prospectLocation: msg.location.slice(0, 200),
+          receiverTimezone: receiverTimezone.slice(0, 80),
+          latestMessage: msg.message.slice(0, 4000),
+          conversationText: conversationText.slice(0, 12000),
+          intent: ai.intent,
+          summary: ai.summary.slice(0, 320),
+          slotsJson: JSON.stringify(calResult.slots || []).slice(0, 2000),
+          draftMessage: ai.draftMessage.slice(0, 2500),
+          status: 'pending',
+          approvedByEmail: '',
+          createdAt: now,
+          updatedAt: now
+        });
+        newItems++;
+        createdItems.push({
+          accountName: displayName,
+          prospectName: msg.prospectName.slice(0, 160),
+          intent: ai.intent,
+          summary: ai.summary.slice(0, 320),
+          latestMessage: msg.message.slice(0, 400),
+          slotsCount: Array.isArray(calResult.slots) ? calResult.slots.length : 0
+        });
+      }
+    } catch (err) {
+      errors.push(`${acct.name} (DM inbox): ${err.message}`);
+      console.warn(`[automation/inbox] ${acct.name} error: ${err.message}`);
     }
   }
 
