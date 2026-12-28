@@ -1048,95 +1048,126 @@ function resolveProfileForQueueItem(account, profileId) {
   };
 }
 
-app.post('/api/automation/poll', express.json({ limit: '64kb' }), async (req, res) => {
+async function listAllRosterAccounts() {
+  const snap = await adminDb.collection('rosterAccounts').get();
+  const list = [];
+  snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+  return list;
+}
+
+function verifyCronSecretHeader(req) {
+  const expected = process.env.AUTOMATION_CRON_SECRET || '';
+  const provided = String(req.get('X-Cron-Secret') || '');
+  if (!expected || !provided) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabel = 'user' }) {
   const startedAt = Date.now();
-  const caller = await verifyApprovedBearer(req);
-  if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
-
   const openRouterKey = process.env.OPENROUTER_API_KEY || '';
-  const requestedAccountId = req.body && req.body.accountId ? String(req.body.accountId) : '';
-
-  try {
-    const allAccounts = await listAuthorizedAccountsForCaller(caller.uid);
-    const pollTargets = [];
-    for (const acct of allAccounts) {
-      if (requestedAccountId && acct.id !== requestedAccountId) continue;
-      for (const target of getWebhookTargetsForAccount(acct)) {
-        pollTargets.push({ acct, target });
-      }
+  const pollTargets = [];
+  for (const acct of accounts) {
+    if (requestedAccountId && acct.id !== requestedAccountId) continue;
+    for (const target of getWebhookTargetsForAccount(acct)) {
+      pollTargets.push({ acct, target });
     }
+  }
 
-    if (pollTargets.length === 0) {
-      return res.json({
-        ok: true,
-        polledAccounts: 0,
-        newItems: 0,
-        remainingPending: 0,
-        message: 'No accounts or linked profiles have a Ulinc "New message" webhook URL configured yet.'
+  if (pollTargets.length === 0) {
+    return {
+      ok: true,
+      polledAccounts: 0,
+      newItems: 0,
+      remainingPending: 0,
+      errors: [],
+      message: 'No accounts or linked profiles have a Ulinc "New message" webhook URL configured yet.'
+    };
+  }
+
+  console.log(`[automation/poll] Starting poll for ${pollTargets.length} profile target(s) (caller=${callerLabel})`);
+
+  let newItems = 0;
+  let remainingPending = 0;
+  const errors = [];
+  const calendlyCache = new Map();
+
+  for (const { acct, target } of pollTargets) {
+    try {
+      const pollRes = await fetch(target.webhookNewMessage, {
+        method: 'GET',
+        headers: { Accept: 'application/json', 'User-Agent': BROWSER_UA },
+        signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS)
       });
-    }
 
-    console.log(`[automation/poll] Starting poll for ${pollTargets.length} profile target(s) (caller=${caller.email || caller.uid})`);
+      if (!pollRes.ok) {
+        errors.push(`${target.displayName}: webhook returned HTTP ${pollRes.status}`);
+        console.warn(`[automation/poll] ${target.displayName}: HTTP ${pollRes.status}`);
+        continue;
+      }
 
-    let newItems = 0;
-    let remainingPending = 0;
-    const errors = [];
-    const calendlyCache = new Map();
-
-    for (const { acct, target } of pollTargets) {
+      const rawText = await pollRes.text();
+      let parsedJson = null;
       try {
-        const pollRes = await fetch(target.webhookNewMessage, {
-          method: 'GET',
-          headers: { Accept: 'application/json', 'User-Agent': BROWSER_UA },
-          signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS)
+        parsedJson = JSON.parse(rawText);
+      } catch (_) {
+        errors.push(`${target.displayName}: webhook did not return valid JSON`);
+        console.warn(`[automation/poll] ${target.displayName}: non-JSON webhook response (len=${rawText.length})`);
+        continue;
+      }
+
+      const messages = automation.normalizeUlincPollPayload(parsedJson);
+      console.log(`[automation/poll] ${target.displayName}: normalized ${messages.length} message(s)`);
+
+      for (const msg of messages) {
+        const itemKey = target.profileId
+          ? `${acct.id}::${target.profileId}::${msg.contactId}::${msg.message.slice(0, 120)}`
+          : `${acct.id}::${msg.contactId}::${msg.message.slice(0, 120)}`;
+        const itemId = sha256Hex(itemKey).slice(0, 28);
+        const docRef = adminDb.collection('approvalQueue').doc(itemId);
+        const existing = await docRef.get();
+        if (existing.exists) continue;
+
+        if (newItems >= MAX_NEW_ITEMS_PER_POLL) {
+          remainingPending++;
+          continue;
+        }
+
+        const conversationText =
+          (await fetchCompleteConversation(target.webhookConversation, msg.contactId)) || msg.message;
+
+        let receiverTimezone = automation.inferReceiverTimezone({
+          explicitTimezone: msg.explicitTz,
+          location: msg.location,
+          messageText: conversationText
         });
 
-        if (!pollRes.ok) {
-          errors.push(`${target.displayName}: webhook returned HTTP ${pollRes.status}`);
-          console.warn(`[automation/poll] ${target.displayName}: HTTP ${pollRes.status}`);
-          continue;
-        }
+        let calResult = await automation.fetchCalendlyTwoSlots(target.calendar, receiverTimezone, calendlyCache);
+        receiverTimezone = calResult.timezone || receiverTimezone;
 
-        const rawText = await pollRes.text();
-        let parsedJson = null;
-        try {
-          parsedJson = JSON.parse(rawText);
-        } catch (_) {
-          errors.push(`${target.displayName}: webhook did not return valid JSON`);
-          console.warn(`[automation/poll] ${target.displayName}: non-JSON webhook response (len=${rawText.length})`);
-          continue;
-        }
+        let ai = await automation.classifyAndDraftWithOpenRouter({
+          apiKey: openRouterKey,
+          clientName: target.displayName,
+          prospectName: msg.prospectName,
+          prospectLocation: msg.location,
+          receiverTimezone,
+          calendlyUrl: target.calendar || '',
+          slots: calResult.slots,
+          latestMessage: msg.message,
+          conversationText
+        });
 
-        const messages = automation.normalizeUlincPollPayload(parsedJson);
-        console.log(`[automation/poll] ${target.displayName}: normalized ${messages.length} message(s)`);
-
-        for (const msg of messages) {
-          const itemKey = target.profileId
-            ? `${acct.id}::${target.profileId}::${msg.contactId}::${msg.message.slice(0, 120)}`
-            : `${acct.id}::${msg.contactId}::${msg.message.slice(0, 120)}`;
-          const itemId = sha256Hex(itemKey).slice(0, 28);
-          const docRef = adminDb.collection('approvalQueue').doc(itemId);
-          const existing = await docRef.get();
-          if (existing.exists) continue;
-
-          if (newItems >= MAX_NEW_ITEMS_PER_POLL) {
-            remainingPending++;
-            continue;
-          }
-
-          const conversationText =
-            (await fetchCompleteConversation(target.webhookConversation, msg.contactId)) || msg.message;
-
-          let receiverTimezone = automation.inferReceiverTimezone({
-            explicitTimezone: msg.explicitTz,
-            location: msg.location,
-            messageText: conversationText
-          });
-
-          let calResult = await automation.fetchCalendlyTwoSlots(target.calendar, receiverTimezone, calendlyCache);
-          receiverTimezone = calResult.timezone || receiverTimezone;
-
-          let ai = await automation.classifyAndDraftWithOpenRouter({
+        // If AI inferred a more specific receiver timezone from the conversation, re-format the 2 slots & draft in that timezone
+        if (
+          ai.detectedTimezone &&
+          ai.detectedTimezone !== receiverTimezone &&
+          automation.isValidIanaTimezone(ai.detectedTimezone)
+        ) {
+          receiverTimezone = ai.detectedTimezone;
+          calResult = await automation.fetchCalendlyTwoSlots(target.calendar, receiverTimezone, calendlyCache);
+          ai = await automation.classifyAndDraftWithOpenRouter({
             apiKey: openRouterKey,
             clientName: target.displayName,
             prospectName: msg.prospectName,
@@ -1147,73 +1178,85 @@ app.post('/api/automation/poll', express.json({ limit: '64kb' }), async (req, re
             latestMessage: msg.message,
             conversationText
           });
-
-          // If AI inferred a more specific receiver timezone from the conversation, re-format the 2 slots & draft in that timezone
-          if (
-            ai.detectedTimezone &&
-            ai.detectedTimezone !== receiverTimezone &&
-            automation.isValidIanaTimezone(ai.detectedTimezone)
-          ) {
-            receiverTimezone = ai.detectedTimezone;
-            calResult = await automation.fetchCalendlyTwoSlots(target.calendar, receiverTimezone, calendlyCache);
-            ai = await automation.classifyAndDraftWithOpenRouter({
-              apiKey: openRouterKey,
-              clientName: target.displayName,
-              prospectName: msg.prospectName,
-              prospectLocation: msg.location,
-              receiverTimezone,
-              calendlyUrl: target.calendar || '',
-              slots: calResult.slots,
-              latestMessage: msg.message,
-              conversationText
-            });
-          }
-
-          const now = Date.now();
-          await docRef.set({
-            ownerId: acct.ownerId,
-            isShared: Boolean(acct.isShared),
-            accountId: acct.id,
-            profileId: target.profileId.slice(0, 80),
-            accountName: target.displayName.slice(0, 160),
-            contactId: msg.contactId.slice(0, 128),
-            prospectName: msg.prospectName.slice(0, 160),
-            prospectEmail: msg.prospectEmail.slice(0, 320),
-            prospectLocation: msg.location.slice(0, 200),
-            receiverTimezone: receiverTimezone.slice(0, 80),
-            latestMessage: msg.message.slice(0, 4000),
-            conversationText: conversationText.slice(0, 12000),
-            intent: ai.intent,
-            summary: ai.summary.slice(0, 320),
-            slotsJson: JSON.stringify(calResult.slots || []).slice(0, 2000),
-            draftMessage: ai.draftMessage.slice(0, 2500),
-            status: 'pending',
-            approvedByEmail: '',
-            createdAt: now,
-            updatedAt: now
-          });
-          newItems++;
         }
-      } catch (err) {
-        errors.push(`${target.displayName}: ${err.message}`);
-        console.warn(`[automation/poll] ${target.displayName} error: ${err.message}`);
+
+        const now = Date.now();
+        await docRef.set({
+          ownerId: acct.ownerId,
+          isShared: Boolean(acct.isShared),
+          accountId: acct.id,
+          profileId: target.profileId.slice(0, 80),
+          accountName: target.displayName.slice(0, 160),
+          contactId: msg.contactId.slice(0, 128),
+          prospectName: msg.prospectName.slice(0, 160),
+          prospectEmail: msg.prospectEmail.slice(0, 320),
+          prospectLocation: msg.location.slice(0, 200),
+          receiverTimezone: receiverTimezone.slice(0, 80),
+          latestMessage: msg.message.slice(0, 4000),
+          conversationText: conversationText.slice(0, 12000),
+          intent: ai.intent,
+          summary: ai.summary.slice(0, 320),
+          slotsJson: JSON.stringify(calResult.slots || []).slice(0, 2000),
+          draftMessage: ai.draftMessage.slice(0, 2500),
+          status: 'pending',
+          approvedByEmail: '',
+          createdAt: now,
+          updatedAt: now
+        });
+        newItems++;
       }
+    } catch (err) {
+      errors.push(`${target.displayName}: ${err.message}`);
+      console.warn(`[automation/poll] ${target.displayName} error: ${err.message}`);
     }
+  }
 
-    const durationMs = Date.now() - startedAt;
-    console.log(
-      `[automation/poll] Done in ${durationMs}ms: polled=${pollTargets.length}, new=${newItems}, remaining=${remainingPending}, errors=${errors.length}`
-    );
+  const durationMs = Date.now() - startedAt;
+  console.log(
+    `[automation/poll] Done in ${durationMs}ms: polled=${pollTargets.length}, new=${newItems}, remaining=${remainingPending}, errors=${errors.length}`
+  );
 
-    return res.json({
-      ok: true,
-      polledAccounts: pollTargets.length,
-      newItems,
-      remainingPending,
-      errors
+  return {
+    ok: true,
+    polledAccounts: pollTargets.length,
+    newItems,
+    remainingPending,
+    errors
+  };
+}
+
+app.post('/api/automation/poll', express.json({ limit: '64kb' }), async (req, res) => {
+  const caller = await verifyApprovedBearer(req);
+  if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
+
+  const requestedAccountId = req.body && req.body.accountId ? String(req.body.accountId) : '';
+  try {
+    const allAccounts = await listAuthorizedAccountsForCaller(caller.uid);
+    const result = await runAutomationPoll({
+      accounts: allAccounts,
+      requestedAccountId,
+      callerLabel: caller.email || caller.uid
     });
+    return res.json(result);
   } catch (err) {
     console.error('[automation/poll] Fatal error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/automation/poll-scheduled', express.json({ limit: '16kb' }), async (req, res) => {
+  if (!verifyCronSecretHeader(req)) {
+    return res.status(401).json({ error: 'Unauthorized scheduler request' });
+  }
+  try {
+    const allAccounts = await listAllRosterAccounts();
+    const result = await runAutomationPoll({
+      accounts: allAccounts,
+      callerLabel: 'cloud-scheduler'
+    });
+    return res.json(result);
+  } catch (err) {
+    console.error('[automation/poll-scheduled] Fatal error:', err);
     return res.status(500).json({ error: err.message });
   }
 });
