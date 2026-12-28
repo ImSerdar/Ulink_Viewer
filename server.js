@@ -1293,10 +1293,41 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
       const lastUrlIdMatch = String(sessData.lastUrl || '').match(/\/(\d{5,10})\//);
       const profileAccountIds = lastUrlIdMatch ? [lastUrlIdMatch[1]] : [];
 
+      const linkedProfiles = parseLinkedProfiles(acct.linkedProfilesJson);
+      const hasPrimaryWebhook = Boolean(acct.webhookNewMessage && /^https?:\/\//i.test(acct.webhookNewMessage));
+      const acctEmailLower = String(acct.email || '').toLowerCase();
+
+      // Helper to match a Ulinc profile name against the configured linked profiles on this roster row
+      const matchLinkedProfile = (rawProfileName) => {
+        const pNameLower = String(rawProfileName || '').trim().toLowerCase();
+        if (!pNameLower || linkedProfiles.length === 0) return null;
+        return (
+          linkedProfiles.find((lp) => lp.name && pNameLower.includes(lp.name.toLowerCase())) ||
+          linkedProfiles.find((lp) => {
+            if (!lp.name) return false;
+            const localPart = pNameLower.split('@')[0];
+            const firstToken = lp.name.toLowerCase().split(/\s+/)[0];
+            return (
+              (localPart && lp.name.toLowerCase().includes(localPart)) ||
+              (firstToken && firstToken.length >= 3 && localPart.includes(firstToken))
+            );
+          }) ||
+          (linkedProfiles.length === 1 && pNameLower === acctEmailLower ? linkedProfiles[0] : null)
+        );
+      };
+
       const inboxResult = await ulincInboxReader.fetchUnreadInboxMessages({
         rawCookies,
         maxThreads: Math.max(1, MAX_NEW_ITEMS_PER_POLL - newItems),
-        profileAccountIds
+        profileAccountIds,
+        rowFilter: (row) => {
+          // If linked profiles are configured on this roster row, ONLY scan those profiles
+          // (unless the primary row also has its own webhook configured).
+          if (linkedProfiles.length > 0 && !hasPrimaryWebhook) {
+            return Boolean(matchLinkedProfile(row.profileName));
+          }
+          return true;
+        }
       });
 
       if (!inboxResult.ok) {
@@ -1309,21 +1340,13 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
       }
 
       console.log(
-        `[automation/inbox] ${acct.name}: unreadRows=${inboxResult.unreadCount || 0}, prospectDms=${inboxResult.messages.length}`
+        `[automation/inbox] ${acct.name}: unreadRows=${inboxResult.unreadCount || 0}, matchedDms=${inboxResult.messages.length}`
       );
 
-      const linkedProfiles = parseLinkedProfiles(acct.linkedProfilesJson);
-
       for (const msg of inboxResult.messages) {
-        // Match Ulinc profile name to a linked profile entry when possible
-        const pNameLower = String(msg.profileName || '').toLowerCase();
-        const acctEmailLower = String(acct.email || '').toLowerCase();
-        let matched = null;
-        if (linkedProfiles.length > 0) {
-          matched =
-            linkedProfiles.find((lp) => lp.name && pNameLower && pNameLower.includes(lp.name.toLowerCase())) ||
-            linkedProfiles.find((lp) => lp.name && pNameLower && lp.name.toLowerCase().includes(pNameLower.split('@')[0])) ||
-            (linkedProfiles.length === 1 && pNameLower === acctEmailLower ? linkedProfiles[0] : null);
+        const matched = matchLinkedProfile(msg.profileName);
+        if (linkedProfiles.length > 0 && !hasPrimaryWebhook && !matched) {
+          continue;
         }
 
         const profileId = matched ? matched.id : '';
