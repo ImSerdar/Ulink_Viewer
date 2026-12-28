@@ -1579,9 +1579,73 @@ app.post('/api/automation/queue/:itemId/approve', express.json({ limit: '64kb' }
   if (!account) return res.status(404).json({ error: 'Associated roster account not found' });
 
   const resolvedProfile = resolveProfileForQueueItem(account, item.profileId || '');
+
+  // 1. Primary send path: direct authenticated Ulinc Livewire sendMessage (identical to clicking Send
+  // in Direct chat UI — works for both campaign replies AND regular/imported LinkedIn DMs, and shows
+  // up immediately in the chat thread).
+  try {
+    const sessSnap = await adminDb.collection('ulincSessions').doc(item.accountId).get();
+    if (sessSnap.exists) {
+      const sessData = sessSnap.data() || {};
+      if (sessData.authenticated && sessData.cookiesJson) {
+        const rawCookies = JSON.parse(sessData.cookiesJson);
+        let ulincAccountId = '';
+        const lastUrlMatch = String(sessData.lastUrl || '').match(/\/(\d{5,10})\//);
+        if (lastUrlMatch) ulincAccountId = lastUrlMatch[1];
+
+        // Resolve exact numeric Ulinc profile ID for multi-account logins when available
+        try {
+          const cookieHeader = Object.entries(rawCookies)
+            .map(([k, v]) => `${k}=${typeof v === 'string' ? v : v && v.value ? v.value : ''}`)
+            .filter((p) => !p.endsWith('='))
+            .join('; ');
+          const accRes = await fetch(`${ULINC_ORIGIN}/accounts/`, {
+            headers: { Cookie: cookieHeader, 'User-Agent': BROWSER_UA, Accept: 'text/html' },
+            signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS)
+          });
+          if (accRes.ok) {
+            const accHtml = await accRes.text();
+            const linked = ulincInboxReader.parseLinkedAccountsFromHtml(accHtml);
+            const targetLabel = String(item.accountName || resolvedProfile.displayName || '').toLowerCase();
+            const firstToken = targetLabel.split(/[\s(]+/)[0] || '';
+            const match =
+              linked.find((a) => a.name && targetLabel.includes(a.name.toLowerCase())) ||
+              linked.find((a) => a.name && firstToken.length >= 3 && a.name.toLowerCase().includes(firstToken));
+            if (match) ulincAccountId = match.accountId;
+          }
+        } catch (_) {}
+
+        if (ulincAccountId && item.contactId) {
+          const dmSend = await ulincInboxReader.sendDirectMessageViaUlinc({
+            rawCookies,
+            ulincAccountId,
+            contactId: item.contactId,
+            message: finalMessage
+          });
+          if (dmSend.ok) {
+            await docRef.update({
+              draftMessage: finalMessage.slice(0, 2500),
+              status: 'sent',
+              approvedByEmail: caller.email.slice(0, 320),
+              updatedAt: Date.now()
+            });
+            console.log(
+              `[automation/approve] Sent directly via Ulinc Livewire (account=${ulincAccountId}, contact=${item.contactId})`
+            );
+            return res.json({ ok: true, method: 'direct_chat' });
+          }
+          console.warn(`[automation/approve] Direct send failed (${dmSend.error}), falling back to webhook`);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`[automation/approve] Direct send error (${err.message}), falling back to webhook`);
+  }
+
+  // 2. Fallback send path: Ulinc "Custom message" webhook POST
   if (!resolvedProfile.webhookCustomMessage || !/^https?:\/\//i.test(resolvedProfile.webhookCustomMessage)) {
     return res.status(400).json({
-      error: `No Ulinc "Custom message" webhook URL is configured for ${resolvedProfile.displayName}. Add it in Roster → Webhooks first.`
+      error: `Direct Ulinc send unavailable and no "Custom message" webhook URL is configured for ${resolvedProfile.displayName}.`
     });
   }
 
@@ -1610,7 +1674,7 @@ app.post('/api/automation/queue/:itemId/approve', express.json({ limit: '64kb' }
       updatedAt: Date.now()
     });
 
-    return res.json({ ok: true });
+    return res.json({ ok: true, method: 'webhook' });
   } catch (err) {
     return res.status(502).json({ error: `Failed calling Ulinc webhook: ${err.message}` });
   }
