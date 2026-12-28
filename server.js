@@ -5,15 +5,65 @@ const path = require('path');
 const express = require('express');
 const admin = require('firebase-admin');
 const { getFirestore } = require('firebase-admin/firestore');
+const nodemailer = require('nodemailer');
 const firebaseConfig = require('./firebase-applet-config.json');
 const automation = require('./lib/automation-engine');
 
 const ULINC_ORIGIN = 'https://ulinc.co';
 const ADMIN_EMAIL = 'serdaralkan95@gmail.com';
+const APP_PUBLIC_URL = 'https://ulink-viewer-681174468990.us-east1.run.app';
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 const PROXY_COOKIE_NAME = '__ulink_ticket';
 const TICKET_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+
+async function sendNewDraftsNotificationEmail(createdItems) {
+  if (!Array.isArray(createdItems) || createdItems.length === 0) return;
+  const gmailUser = (process.env.GMAIL_USER || ADMIN_EMAIL).trim();
+  const gmailAppPassword = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
+  const notifyTo = (process.env.NOTIFY_EMAIL_TO || gmailUser).trim();
+
+  if (!gmailUser || !gmailAppPassword || !notifyTo) {
+    return;
+  }
+
+  try {
+    const transporter = nodemailer.createTransport({
+      service: 'gmail',
+      auth: {
+        user: gmailUser,
+        pass: gmailAppPassword
+      }
+    });
+
+    const count = createdItems.length;
+    const subject =
+      count === 1
+        ? `Ulink AI Queue: New reply from ${createdItems[0].prospectName}`
+        : `Ulink AI Queue: ${count} new replies ready to approve`;
+
+    const textLines = [
+      `${count} new AI-drafted repl${count === 1 ? 'y is' : 'ies are'} waiting for your approval in Ulink Viewer:`,
+      '',
+      ...createdItems.map((item, idx) => {
+        const slotLine = item.slotsCount > 0 ? `${item.slotsCount} live Calendly slot(s)` : 'No Calendly slots';
+        return `${idx + 1}. ${item.prospectName} (via ${item.accountName}) — [${item.intent}] ${slotLine}\n   Summary: ${item.summary || item.latestMessage.slice(0, 140)}`;
+      }),
+      '',
+      `Open AI Queue: ${APP_PUBLIC_URL}`
+    ];
+
+    const info = await transporter.sendMail({
+      from: `"Ulink Viewer" <${gmailUser}>`,
+      to: notifyTo,
+      subject,
+      text: textLines.join('\n')
+    });
+    console.log(`[automation/email] Sent notification for ${count} new item(s) to ${notifyTo} (id=${info.messageId})`);
+  } catch (err) {
+    console.warn(`[automation/email] Failed to send notification email: ${err.message}`);
+  }
+}
 
 const adminApp = admin.apps.length
   ? admin.app()
@@ -1091,6 +1141,7 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
 
   let newItems = 0;
   let remainingPending = 0;
+  const createdItems = [];
   const errors = [];
   const calendlyCache = new Map();
 
@@ -1204,11 +1255,23 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
           updatedAt: now
         });
         newItems++;
+        createdItems.push({
+          accountName: target.displayName.slice(0, 160),
+          prospectName: msg.prospectName.slice(0, 160),
+          intent: ai.intent,
+          summary: ai.summary.slice(0, 320),
+          latestMessage: msg.message.slice(0, 400),
+          slotsCount: Array.isArray(calResult.slots) ? calResult.slots.length : 0
+        });
       }
     } catch (err) {
       errors.push(`${target.displayName}: ${err.message}`);
       console.warn(`[automation/poll] ${target.displayName} error: ${err.message}`);
     }
+  }
+
+  if (createdItems.length > 0) {
+    await sendNewDraftsNotificationEmail(createdItems);
   }
 
   const durationMs = Date.now() - startedAt;
