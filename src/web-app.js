@@ -2853,6 +2853,22 @@ function renderApprovalQueue() {
         ? `<option value="${escapeHtml(tzValue)}" selected>${escapeHtml(tzValue)}</option>`
         : '';
 
+      const detectedEmail =
+        item.prospectEmail ||
+        (String(`${item.latestMessage || ''} ${item.conversationText || ''}`).match(
+          /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/
+        ) || [''])[0];
+      const slotSelectOptions =
+        slots.length > 0
+          ? slots
+              .map(
+                (s) =>
+                  `<option value="${escapeHtml(s.startTime)}">${escapeHtml(s.label)}</option>`
+              )
+              .join('')
+          : '<option value="">No slots — click Refresh 2 Times</option>';
+      const showBookByDefault = item.status === 'pending' && item.intent === 'ready_to_book';
+
       const slotsMarkup =
         slots.length > 0
           ? slots.map((s) => `<span class="slot-chip">📅 ${escapeHtml(s.label)}</span>`).join('')
@@ -2887,13 +2903,37 @@ function renderApprovalQueue() {
             ${slotsMarkup}
           </div>
 
+          ${
+            item.status === 'pending'
+              ? `
+          <div class="queue-book-panel" ${showBookByDefault ? '' : 'hidden'}>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:12px;">Book on Calendly</strong>
+              <span style="font-size:11.5px;color:var(--text-muted);">Booked in Receiver TZ: <strong>${escapeHtml(tzValue)}</strong></span>
+            </div>
+            <div class="queue-book-grid">
+              <input type="text" class="book-name-input" placeholder="Full name" value="${escapeHtml(item.prospectName || '')}" aria-label="Invitee name" />
+              <input type="email" class="book-email-input" placeholder="Prospect email" value="${escapeHtml(detectedEmail)}" aria-label="Invitee email" />
+              <select class="book-slot-select" aria-label="Calendly timeslot">${slotSelectOptions}</select>
+            </div>
+            <div class="queue-book-footer">
+              <span style="font-size:11px;color:var(--text-muted);">Uses the Receiver TZ dropdown above so the invite matches their local time.</span>
+              <button type="button" class="btn btn-sm btn-primary btn-confirm-book-calendly" ${slots.length === 0 ? 'disabled' : ''}>
+                Confirm &amp; Book on Calendly
+              </button>
+            </div>
+          </div>`
+              : ''
+          }
+
           <textarea class="queue-draft-textarea" ${item.status === 'sent' ? 'readonly' : ''}>${escapeHtml(item.draftMessage)}</textarea>
 
           <div class="queue-card-actions">
             <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
               ${
                 item.status === 'pending'
-                  ? `<button type="button" class="btn btn-sm btn-primary btn-approve-send">Approve &amp; Send via Ulinc</button>`
+                  ? `<button type="button" class="btn btn-sm btn-primary btn-approve-send">Approve &amp; Send via Ulinc</button>
+                     <button type="button" class="btn btn-sm btn-toggle-book-panel">${showBookByDefault ? 'Hide Booking' : 'Book on Calendly'}</button>`
                   : item.status === 'sent'
                     ? `<span class="row-status-badge badge-ready">Sent by ${escapeHtml(item.approvedByEmail || 'team')}</span>`
                     : `<span class="row-status-badge badge-idle">Dismissed</span>`
@@ -3142,6 +3182,86 @@ function bindAutomationEvents() {
         showToast(`Send failed: ${err.message}`, 'error');
         btn.disabled = false;
         btn.textContent = 'Approve & Send via Ulinc';
+      }
+    } else if (e.target.closest('.btn-toggle-book-panel')) {
+      const btn = e.target.closest('.btn-toggle-book-panel');
+      const panel = card.querySelector('.queue-book-panel');
+      if (panel) {
+        const nextHidden = !panel.hidden;
+        panel.hidden = nextHidden;
+        btn.textContent = nextHidden ? 'Book on Calendly' : 'Hide Booking';
+        if (!nextHidden) {
+          const emailInput = panel.querySelector('.book-email-input');
+          if (emailInput && !emailInput.value) emailInput.focus();
+        }
+      }
+    } else if (e.target.closest('.btn-confirm-book-calendly')) {
+      const btn = e.target.closest('.btn-confirm-book-calendly');
+      const panel = card.querySelector('.queue-book-panel');
+      const tzSelect = card.querySelector('.queue-tz-select');
+      const nameInput = panel ? panel.querySelector('.book-name-input') : null;
+      const emailInput = panel ? panel.querySelector('.book-email-input') : null;
+      const slotSelect = panel ? panel.querySelector('.book-slot-select') : null;
+
+      const inviteeName = String(nameInput ? nameInput.value : item.prospectName || '').trim();
+      const inviteeEmail = String(emailInput ? emailInput.value : item.prospectEmail || '').trim();
+      const startTime = String(slotSelect ? slotSelect.value : '').trim();
+      const selectedTz = String(tzSelect ? tzSelect.value : item.receiverTimezone || 'America/New_York').trim();
+
+      if (!inviteeEmail) {
+        showToast('Enter the prospect email address first to book on Calendly.', 'error');
+        if (emailInput) emailInput.focus();
+        return;
+      }
+      if (!startTime) {
+        showToast('Select a timeslot first (or click Refresh 2 Times).', 'error');
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = 'Booking…';
+      try {
+        const idToken = await auth.currentUser.getIdToken();
+        const res = await fetch(`/api/automation/queue/${encodeURIComponent(itemId)}/book`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`
+          },
+          body: JSON.stringify({
+            name: inviteeName,
+            email: inviteeEmail,
+            startTime,
+            receiverTimezone: selectedTz
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Could not book on Calendly.', 'error');
+          if (data.fallbackToPanel) {
+            await launchSelectedTabs(item.accountId);
+            const tab = state.tabs.get(item.accountId);
+            const acct = getAccountById(item.accountId);
+            if (tab && acct) {
+              const linked =
+                item.profileId && Array.isArray(acct.linkedProfiles)
+                  ? acct.linkedProfiles.find((p) => p.id === item.profileId)
+                  : null;
+              const effectiveAcct = linked && linked.calendar ? { ...acct, calendar: linked.calendar } : acct;
+              tab.prospect = { name: inviteeName, email: inviteeEmail };
+              createCalendlySlotContent(effectiveAcct, tab);
+              updateActivePaneToolbar();
+            }
+          }
+        } else {
+          showToast(`Booked ${data.bookedAtLabel} (${data.receiverTimezone}) for ${data.inviteeEmail}!`, 'success');
+        }
+      } catch (err) {
+        showToast(`Booking failed: ${err.message}`, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Confirm & Book on Calendly';
       }
     } else if (e.target.closest('.btn-open-queue-tab')) {
       await launchSelectedTabs(item.accountId);

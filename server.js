@@ -1588,6 +1588,77 @@ app.post('/api/automation/queue/:itemId/refresh', express.json({ limit: '64kb' }
   });
 });
 
+app.post('/api/automation/queue/:itemId/book', express.json({ limit: '64kb' }), async (req, res) => {
+  const caller = await verifyApprovedBearer(req);
+  if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
+
+  const { itemId } = req.params;
+  const body = req.body || {};
+  const inviteeName = String(body.name || '').trim();
+  const inviteeEmail = String(body.email || '').trim();
+  const startTime = String(body.startTime || '').trim();
+  const requestedTz = String(body.receiverTimezone || '').trim();
+
+  const docRef = adminDb.collection('approvalQueue').doc(itemId);
+  const snap = await docRef.get();
+  if (!snap.exists) return res.status(404).json({ error: 'Queue item not found' });
+
+  const item = snap.data();
+  if (item.ownerId !== caller.uid && item.isShared !== true) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const account = await getAuthorizedAccount(item.accountId, caller.uid, true);
+  if (!account) return res.status(404).json({ error: 'Associated roster account not found' });
+
+  const resolvedProfile = resolveProfileForQueueItem(account, item.profileId || '');
+  const receiverTimezone = automation.isValidIanaTimezone(requestedTz)
+    ? requestedTz
+    : item.receiverTimezone || 'America/New_York';
+
+  const result = await automation.bookCalendlySlot({
+    calendlyUrl: resolvedProfile.calendar || account.calendar || '',
+    startTime,
+    name: inviteeName || item.prospectName,
+    email: inviteeEmail || item.prospectEmail || automation.extractEmailFromText(item.conversationText),
+    receiverTimezone
+  });
+
+  if (!result.ok) {
+    return res.status(result.fallbackToPanel ? 422 : 400).json({
+      ok: false,
+      error: result.error,
+      fallbackToPanel: Boolean(result.fallbackToPanel)
+    });
+  }
+
+  const firstName = String(result.inviteeName || item.prospectName || '').trim().split(/\s+/)[0] || 'there';
+  const confirmationDraft = `All set, ${firstName} — just booked ${result.bookedAtLabel} and sent the calendar invite to ${result.inviteeEmail}. Looking forward to chatting then!`;
+  const bookingSummary = `Booked on Calendly: ${result.bookedAtLabel} (${result.inviteeEmail})`.slice(0, 320);
+
+  await docRef.update({
+    receiverTimezone: result.receiverTimezone.slice(0, 80),
+    summary: bookingSummary,
+    draftMessage: confirmationDraft.slice(0, 2500),
+    updatedAt: Date.now()
+  });
+
+  console.log(
+    `[automation/book] Booked ${itemId} for ${result.bookedAtLabel} (${result.receiverTimezone}) via ${resolvedProfile.displayName}`
+  );
+
+  return res.json({
+    ok: true,
+    bookedAtLabel: result.bookedAtLabel,
+    receiverTimezone: result.receiverTimezone,
+    inviteeEmail: result.inviteeEmail,
+    draftMessage: confirmationDraft,
+    summary: bookingSummary,
+    cancelUrl: result.cancelUrl || '',
+    rescheduleUrl: result.rescheduleUrl || ''
+  });
+});
+
 app.post('/api/automation/queue/:itemId/approve', express.json({ limit: '64kb' }), async (req, res) => {
   const caller = await verifyApprovedBearer(req);
   if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
