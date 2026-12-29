@@ -1146,6 +1146,32 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
   const errors = [];
   const calendlyCache = new Map();
 
+  // Load up to 4 recent approved/sent replies per profile (Style Memory) so AI mirrors your real voice
+  let sentDocs = [];
+  try {
+    const sentSnap = await adminDb.collection('approvalQueue').where('status', '==', 'sent').limit(40).get();
+    sentSnap.forEach((d) => {
+      const data = d.data() || {};
+      const text = String(data.draftMessage || '').trim();
+      if (!text || /thanks for getting back to me!.*grab another time/i.test(text)) return;
+      sentDocs.push({
+        accountId: String(data.accountId || ''),
+        profileId: String(data.profileId || ''),
+        text: text.slice(0, 500),
+        updatedAt: Number(data.updatedAt || 0)
+      });
+    });
+    sentDocs.sort((a, b) => b.updatedAt - a.updatedAt);
+  } catch (err) {
+    console.warn('[automation/poll] Could not load style examples:', err.message);
+  }
+  const getStyleExamples = (accountId, profileId = '') => {
+    const exact = sentDocs.filter((s) => s.accountId === accountId && s.profileId === profileId);
+    const sameAcct = sentDocs.filter((s) => s.accountId === accountId && s.profileId !== profileId);
+    const others = sentDocs.filter((s) => s.accountId !== accountId);
+    return [...exact, ...sameAcct, ...others].slice(0, 4).map((s) => s.text);
+  };
+
   for (const { acct, target } of pollTargets) {
     try {
       const pollRes = await fetch(target.webhookNewMessage, {
@@ -1204,6 +1230,7 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
           clientName: target.displayName,
           prospectName: msg.prospectName,
           prospectLocation: msg.location,
+          styleExamples: getStyleExamples(acct.id, target.profileId),
           receiverTimezone,
           calendlyUrl: target.calendar || '',
           slots: calResult.slots,
@@ -1224,6 +1251,7 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
             clientName: target.displayName,
             prospectName: msg.prospectName,
             prospectLocation: msg.location,
+            styleExamples: getStyleExamples(acct.id, target.profileId),
             receiverTimezone,
             calendlyUrl: target.calendar || '',
             slots: calResult.slots,
@@ -1382,6 +1410,8 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
           clientName: displayName,
           prospectName: msg.prospectName,
           prospectLocation: msg.location,
+          prospectProfile: msg.prospectProfile || msg.location || '',
+          styleExamples: getStyleExamples(acct.id, profileId),
           receiverTimezone,
           calendlyUrl: calendarUrl,
           slots: calResult.slots,
@@ -1401,6 +1431,8 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
             clientName: displayName,
             prospectName: msg.prospectName,
             prospectLocation: msg.location,
+            prospectProfile: msg.prospectProfile || msg.location || '',
+            styleExamples: getStyleExamples(acct.id, profileId),
             receiverTimezone,
             calendlyUrl: calendarUrl,
             slots: calResult.slots,
