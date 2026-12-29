@@ -1222,7 +1222,13 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
           messageText: conversationText
         });
 
-        let calResult = await automation.fetchCalendlyTwoSlots(target.calendar, receiverTimezone, calendlyCache);
+        const preferredWeekday = automation.inferRequestedWeekday(msg.message);
+        let calResult = await automation.fetchCalendlyTwoSlots(
+          target.calendar,
+          receiverTimezone,
+          calendlyCache,
+          preferredWeekday
+        );
         receiverTimezone = calResult.timezone || receiverTimezone;
 
         let ai = await automation.classifyAndDraftWithOpenRouter({
@@ -1245,7 +1251,12 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
           automation.isValidIanaTimezone(ai.detectedTimezone)
         ) {
           receiverTimezone = ai.detectedTimezone;
-          calResult = await automation.fetchCalendlyTwoSlots(target.calendar, receiverTimezone, calendlyCache);
+          calResult = await automation.fetchCalendlyTwoSlots(
+            target.calendar,
+            receiverTimezone,
+            calendlyCache,
+            preferredWeekday
+          );
           ai = await automation.classifyAndDraftWithOpenRouter({
             apiKey: openRouterKey,
             clientName: target.displayName,
@@ -1402,7 +1413,13 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
           messageText: conversationText
         });
 
-        let calResult = await automation.fetchCalendlyTwoSlots(calendarUrl, receiverTimezone, calendlyCache);
+        const preferredWeekday = automation.inferRequestedWeekday(msg.message);
+        let calResult = await automation.fetchCalendlyTwoSlots(
+          calendarUrl,
+          receiverTimezone,
+          calendlyCache,
+          preferredWeekday
+        );
         receiverTimezone = calResult.timezone || receiverTimezone;
 
         let ai = await automation.classifyAndDraftWithOpenRouter({
@@ -1425,7 +1442,12 @@ async function runAutomationPoll({ accounts, requestedAccountId = '', callerLabe
           automation.isValidIanaTimezone(ai.detectedTimezone)
         ) {
           receiverTimezone = ai.detectedTimezone;
-          calResult = await automation.fetchCalendlyTwoSlots(calendarUrl, receiverTimezone, calendlyCache);
+          calResult = await automation.fetchCalendlyTwoSlots(
+            calendarUrl,
+            receiverTimezone,
+            calendlyCache,
+            preferredWeekday
+          );
           ai = await automation.classifyAndDraftWithOpenRouter({
             apiKey: openRouterKey,
             clientName: displayName,
@@ -1558,7 +1580,13 @@ app.post('/api/automation/queue/:itemId/refresh', express.json({ limit: '64kb' }
     ? requestedTz
     : item.receiverTimezone || 'America/New_York';
 
-  const calResult = await automation.fetchCalendlyTwoSlots(resolvedProfile.calendar, receiverTimezone);
+  const preferredWeekday = automation.inferRequestedWeekday(item.latestMessage);
+  const calResult = await automation.fetchCalendlyTwoSlots(
+    resolvedProfile.calendar,
+    receiverTimezone,
+    null,
+    preferredWeekday
+  );
   const ai = await automation.classifyAndDraftWithOpenRouter({
     apiKey: process.env.OPENROUTER_API_KEY || '',
     clientName: resolvedProfile.displayName,
