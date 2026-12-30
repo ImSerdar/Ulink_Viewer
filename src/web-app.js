@@ -267,6 +267,11 @@ const dom = {
   whCustomMessage: document.getElementById('wh-custom-message'),
   btnAddLinkedProfile: document.getElementById('btn-add-linked-profile'),
   whLinkedProfilesList: document.getElementById('wh-linked-profiles-list'),
+  btnToggleWhBulk: document.getElementById('btn-toggle-wh-bulk'),
+  whBulkPasteBox: document.getElementById('wh-bulk-paste-box'),
+  whBulkPasteInput: document.getElementById('wh-bulk-paste-input'),
+  btnCancelWhBulk: document.getElementById('btn-cancel-wh-bulk'),
+  btnApplyWhBulk: document.getElementById('btn-apply-wh-bulk'),
 
   toastStack: document.getElementById('toast-stack')
 };
@@ -783,6 +788,9 @@ async function upsertAccountsBatch(incomingAccounts, sourceLabel, explicitIsShar
     const existing = emailKey ? existingByEmail.get(emailKey) : null;
 
     if (existing) {
+      const mergedLinked = Array.isArray(raw.linkedProfiles) && raw.linkedProfiles.length > 0
+        ? RosterUtils.mergeLinkedProfiles(existing.linkedProfiles || [], raw.linkedProfiles)
+        : existing.linkedProfiles || [];
       const mergedRaw = {
         name: raw.name || existing.name,
         email: raw.email || existing.email,
@@ -790,7 +798,11 @@ async function upsertAccountsBatch(incomingAccounts, sourceLabel, explicitIsShar
         calendar: raw.calendar !== '' ? raw.calendar : existing.calendar,
         tag: raw.tag || existing.tag || '',
         active: true,
-        isShared: existing.isShared
+        isShared: existing.isShared,
+        webhookNewMessage: raw.webhookNewMessage || existing.webhookNewMessage || '',
+        webhookConversation: raw.webhookConversation || existing.webhookConversation || '',
+        webhookCustomMessage: raw.webhookCustomMessage || existing.webhookCustomMessage || '',
+        linkedProfilesJson: JSON.stringify(mergedLinked)
       };
       const check = sanitizeAccountPayload(mergedRaw, existing.ownerId);
       if (!check.valid) {
@@ -803,7 +815,14 @@ async function upsertAccountsBatch(incomingAccounts, sourceLabel, explicitIsShar
       });
       updated++;
     } else {
-      const check = sanitizeAccountPayload({ ...raw, isShared: targetShared }, user.uid);
+      const linkedJson =
+        Array.isArray(raw.linkedProfiles) && raw.linkedProfiles.length > 0
+          ? JSON.stringify(raw.linkedProfiles)
+          : raw.linkedProfilesJson || '[]';
+      const check = sanitizeAccountPayload(
+        { ...raw, isShared: targetShared, linkedProfilesJson: linkedJson },
+        user.uid
+      );
       if (!check.valid) {
         skippedInvalid++;
         continue;
@@ -3048,12 +3067,49 @@ function bindAutomationEvents() {
   // Webhooks Modal
   const closeWebhooksModal = () => {
     dom.webhooksModal.hidden = true;
+    if (dom.whBulkPasteBox) dom.whBulkPasteBox.hidden = true;
   };
   dom.btnCloseWebhooks.addEventListener('click', closeWebhooksModal);
   dom.btnCancelWebhooks.addEventListener('click', closeWebhooksModal);
   dom.webhooksModal.addEventListener('click', (e) => {
     if (e.target === dom.webhooksModal) closeWebhooksModal();
   });
+
+  if (dom.btnToggleWhBulk && dom.whBulkPasteBox) {
+    dom.btnToggleWhBulk.addEventListener('click', () => {
+      const nextHidden = !dom.whBulkPasteBox.hidden;
+      dom.whBulkPasteBox.hidden = nextHidden;
+      if (!nextHidden && dom.whBulkPasteInput) dom.whBulkPasteInput.focus();
+    });
+  }
+
+  if (dom.btnCancelWhBulk && dom.whBulkPasteBox) {
+    dom.btnCancelWhBulk.addEventListener('click', () => {
+      dom.whBulkPasteBox.hidden = true;
+      if (dom.whBulkPasteInput) dom.whBulkPasteInput.value = '';
+    });
+  }
+
+  if (dom.btnApplyWhBulk && dom.whBulkPasteInput) {
+    dom.btnApplyWhBulk.addEventListener('click', () => {
+      const rawText = dom.whBulkPasteInput.value.trim();
+      if (!rawText) {
+        showToast('Paste one or more CSV/Excel rows first.', 'error');
+        return;
+      }
+      const parsed = RosterUtils.parseLinkedProfilesText(rawText);
+      if (parsed.length === 0) {
+        showToast('Could not find any valid linked profile rows.', 'error');
+        return;
+      }
+      const current = readLinkedProfilesFromEditor();
+      const merged = RosterUtils.mergeLinkedProfiles(current, parsed);
+      renderLinkedProfilesEditor(merged);
+      dom.whBulkPasteInput.value = '';
+      if (dom.whBulkPasteBox) dom.whBulkPasteBox.hidden = true;
+      showToast(`Imported ${parsed.length} linked profile${parsed.length === 1 ? '' : 's'} — click Save Webhooks to persist.`, 'success');
+    });
+  }
 
   if (dom.btnAddLinkedProfile) {
     dom.btnAddLinkedProfile.addEventListener('click', () => {

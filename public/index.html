@@ -733,7 +733,26 @@
                     <span class="wh-section-title">Linked LinkedIn Profiles</span>
                     <span class="wh-section-hint">For Ulinc logins with multiple accounts under Accounts → Settings</span>
                   </div>
-                  <button type="button" class="btn btn-sm" id="btn-add-linked-profile">+ Add Profile</button>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <button type="button" class="btn btn-sm" id="btn-toggle-wh-bulk">Bulk Paste CSV</button>
+                    <button type="button" class="btn btn-sm" id="btn-add-linked-profile">+ Add Profile</button>
+                  </div>
+                </div>
+                <div id="wh-bulk-paste-box" class="wh-linked-profile-card" hidden>
+                  <div style="font-size:11.5px;color:var(--text-secondary);">
+                    Paste rows from Excel/Google Sheets or CSV (header optional):
+                    <code style="font-size:11px;">Name, Calendly URL, New Message Webhook, Conversation Webhook, Custom Message Webhook</code>
+                  </div>
+                  <textarea
+                    id="wh-bulk-paste-input"
+                    rows="4"
+                    placeholder="Andersan Luong, https://calendly.com/andersan/30min, https://ulinc.co/..., https://ulinc.co/..., https://ulinc.co/..."
+                    style="width:100%;box-sizing:border-box;font-family:var(--font-mono);font-size:11.5px;padding:8px;border:1px solid var(--border);border-radius:6px;background:var(--bg-surface);color:var(--text-primary);"
+                  ></textarea>
+                  <div style="display:flex;justify-content:flex-end;gap:6px;">
+                    <button type="button" class="btn btn-sm btn-ghost" id="btn-cancel-wh-bulk">Cancel</button>
+                    <button type="button" class="btn btn-sm btn-primary" id="btn-apply-wh-bulk">Import into Profiles</button>
+                  </div>
                 </div>
                 <div id="wh-linked-profiles-list" class="wh-linked-profiles-list"></div>
               </div>

@@ -211,3 +211,51 @@ test('Ulinc auto-login fills email + password, preserves CSRF _token, clicks sub
   );
   assert.equal(throttled.state, 'rate_limited');
 });
+
+test('groups multiple CSV rows sharing the same Ulinc login email into linkedProfiles', () => {
+  const csv = [
+    'Name,Email,Code,Profile,Calendar,New Message Webhook,Conversation Webhook,Custom Message Webhook',
+    'ScaleAdvisor,andrew@scale.co,Pass123,Andersan Luong,https://calendly.com/andersan/30min,https://ulinc.co/qt/1,https://ulinc.co/qt/2,https://ulinc.co/qt/3',
+    'ScaleAdvisor,andrew@scale.co,Pass123,Martin Mahdavian,calendly.com/martin/30min,https://ulinc.co/qt/4,,https://ulinc.co/qt/6',
+    'Solo Client,solo@agency.io,SoloPass, ,https://calendly.com/solo/30min,https://ulinc.co/qt/7,,'
+  ].join('\n');
+
+  const res = RosterUtils.parseTextToAccounts(csv);
+  assert.equal(res.accounts.length, 2);
+
+  const shared = res.accounts[0];
+  assert.equal(shared.name, 'ScaleAdvisor');
+  assert.equal(shared.email, 'andrew@scale.co');
+  assert.equal(shared.linkedProfiles.length, 2);
+  assert.equal(shared.linkedProfiles[0].name, 'Andersan Luong');
+  assert.equal(shared.linkedProfiles[0].webhookNewMessage, 'https://ulinc.co/qt/1');
+  assert.equal(shared.linkedProfiles[1].name, 'Martin Mahdavian');
+  assert.equal(shared.linkedProfiles[1].calendar, 'https://calendly.com/martin/30min');
+
+  const solo = res.accounts[1];
+  assert.equal(solo.name, 'Solo Client');
+  assert.equal(solo.linkedProfiles.length, 0);
+  assert.equal(solo.webhookNewMessage, 'https://ulinc.co/qt/7');
+});
+
+test('parses and merges bulk-pasted linked profiles from CSV or Excel TSV', () => {
+  const tsv = [
+    'Andersan Luong\thttps://calendly.com/andersan/30min\thttps://ulinc.co/qt/1\thttps://ulinc.co/qt/2\thttps://ulinc.co/qt/3',
+    'Martin Mahdavian\tcalendly.com/martin/30min\thttps://ulinc.co/qt/4\t\thttps://ulinc.co/qt/6'
+  ].join('\n');
+
+  const parsed = RosterUtils.parseLinkedProfilesText(tsv);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].name, 'Andersan Luong');
+  assert.equal(parsed[1].calendar, 'https://calendly.com/martin/30min');
+
+  const merged = RosterUtils.mergeLinkedProfiles(parsed, [
+    { name: 'andersan luong', calendar: 'https://calendly.com/andersan/new' },
+    { name: 'Jamie Licupa', calendar: 'https://calendly.com/jamie/30min', webhookNewMessage: 'https://ulinc.co/qt/9' }
+  ]);
+  assert.equal(merged.length, 3);
+  assert.equal(merged[0].calendar, 'https://calendly.com/andersan/new');
+  assert.equal(merged[0].webhookNewMessage, 'https://ulinc.co/qt/1');
+  assert.equal(merged[2].name, 'Jamie Licupa');
+});
+
