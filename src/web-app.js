@@ -3458,8 +3458,33 @@ function bindAutomationEvents() {
 // Initialize Auth Lifecycle & UI
 // =========================================================================
 
+function syncThemeButtonIcon() {
+  const isDark = document.documentElement.dataset.theme === 'dark';
+  const moon = document.getElementById('theme-icon-moon');
+  const sun = document.getElementById('theme-icon-sun');
+  const btn = document.getElementById('btn-toggle-theme');
+  if (moon) moon.hidden = isDark;
+  if (sun) sun.hidden = !isDark;
+  if (btn) btn.title = isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode';
+}
+
+function initThemeToggle() {
+  syncThemeButtonIcon();
+  const btn = document.getElementById('btn-toggle-theme');
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try {
+      localStorage.setItem('ulink-theme', next);
+    } catch (_) {}
+    syncThemeButtonIcon();
+  });
+}
+
 applySplitSettings();
 initSplitResizer();
+initThemeToggle();
 bindEvents();
 bindAutomationEvents();
 setLoginGateScreen('loading');
