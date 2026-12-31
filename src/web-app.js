@@ -314,8 +314,42 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+const ulincLinkedProfilesCache = new Map(); // parentAccountId -> [{ accountId, name, entryUrl }]
+
+function parseTabRef(tabId) {
+  const s = String(tabId || '');
+  const idx = s.indexOf('::lp::');
+  if (idx === -1) return { accountId: s, profileId: '' };
+  return { accountId: s.slice(0, idx), profileId: s.slice(idx + 6) };
+}
+
+function getLaunchTabIdsForAccount(acct) {
+  if (!acct) return [];
+  const linked = Array.isArray(acct.linkedProfiles) ? acct.linkedProfiles : [];
+  if (linked.length > 0) {
+    return linked.map((lp) => `${acct.id}::lp::${lp.id}`);
+  }
+  return [acct.id];
+}
+
 function getAccountById(id) {
-  return state.roster.find((a) => a.id === id) || null;
+  const ref = parseTabRef(id);
+  const parent = state.roster.find((a) => a.id === ref.accountId) || null;
+  if (!parent) return null;
+  if (!ref.profileId) return parent;
+  const lp = Array.isArray(parent.linkedProfiles)
+    ? parent.linkedProfiles.find((p) => p.id === ref.profileId)
+    : null;
+  if (!lp) return parent;
+  return {
+    ...parent,
+    id: `${parent.id}::lp::${lp.id}`,
+    parentAccountId: parent.id,
+    profileId: lp.id,
+    name: lp.name || parent.name,
+    calendar: lp.calendar || parent.calendar || '',
+    isLinkedProfileTab: true
+  };
 }
 
 function shouldImportAsShared() {
@@ -1534,6 +1568,48 @@ function mountProxiedUlincFrame(acct, tab, entryUrl) {
   tab.ulincFrame.src = entryUrl;
 }
 
+async function resolveLinkedProfileEntryUrl(parentAccountId, profileName, idToken, fallbackEntryUrl) {
+  let profiles = ulincLinkedProfilesCache.get(parentAccountId);
+  if (!profiles) {
+    try {
+      const res = await fetch(`/api/ulinc/${encodeURIComponent(parentAccountId)}/linked-profiles`, {
+        headers: { Authorization: `Bearer ${idToken}` },
+        credentials: 'same-origin'
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.ok && Array.isArray(data.profiles)) {
+          profiles = data.profiles;
+          ulincLinkedProfilesCache.set(parentAccountId, profiles);
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (!Array.isArray(profiles) || profiles.length === 0) {
+    return fallbackEntryUrl;
+  }
+
+  const target = String(profileName || '').trim().toLowerCase();
+  const targetParts = target.split(/\s+/).filter(Boolean);
+  const targetFirst = targetParts[0] || '';
+  const targetLast = targetParts.length > 1 ? targetParts[targetParts.length - 1] : '';
+
+  const matched =
+    profiles.find((p) => String(p.name || '').trim().toLowerCase() === target) ||
+    profiles.find((p) => {
+      const pn = String(p.name || '').toLowerCase();
+      return targetLast && targetLast.length >= 3 && pn.includes(targetLast);
+    }) ||
+    profiles.find((p) => {
+      const pn = String(p.name || '').toLowerCase();
+      const pf = pn.split(/\s+/)[0] || '';
+      return targetFirst.length >= 3 && pf.length >= 3 && (pf.startsWith(targetFirst.slice(0, 4)) || targetFirst.startsWith(pf.slice(0, 4)));
+    });
+
+  return matched && matched.entryUrl ? matched.entryUrl : fallbackEntryUrl;
+}
+
 async function startTabSession(accountId, forceReset = false) {
   const acct = getAccountById(accountId);
   const tab = state.tabs.get(accountId);
@@ -1544,6 +1620,8 @@ async function startTabSession(accountId, forceReset = false) {
   if (!state.proxyReady) {
     await syncBackendProxyTicket(user);
   }
+
+  const { accountId: parentAccountId } = parseTabRef(accountId);
 
   tab.started = true;
   tab.status = 'working';
@@ -1566,7 +1644,10 @@ async function startTabSession(accountId, forceReset = false) {
 
   try {
     const idToken = await user.getIdToken();
-    const res = await fetch(`/api/ulinc/${encodeURIComponent(accountId)}/autologin`, {
+    if (forceReset) {
+      ulincLinkedProfilesCache.delete(parentAccountId);
+    }
+    const res = await fetch(`/api/ulinc/${encodeURIComponent(parentAccountId)}/autologin`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: {
@@ -1589,9 +1670,18 @@ async function startTabSession(accountId, forceReset = false) {
       tab.status = 'ready';
       tab.statusText = 'Signed in';
       tab.currentUrl = data.upstreamUrl || 'https://ulinc.co/';
-      tab.inboxEntryUrl = data.inboxEntryUrl || data.entryUrl || '';
-      mountProxiedUlincFrame(acct, tab, data.entryUrl);
-      finishQueueInFlight(accountId, Boolean(data.cached));
+      let targetEntryUrl = data.entryUrl;
+      if (acct.isLinkedProfileTab) {
+        targetEntryUrl = await resolveLinkedProfileEntryUrl(
+          parentAccountId,
+          acct.name,
+          idToken,
+          data.entryUrl
+        );
+      }
+      tab.inboxEntryUrl = targetEntryUrl || data.inboxEntryUrl || data.entryUrl || '';
+      mountProxiedUlincFrame(acct, tab, targetEntryUrl);
+      finishQueueInFlight(accountId, Boolean(data.cached || acct.isLinkedProfileTab));
     } else {
       tab.status = 'error';
       tab.statusText = 'Check login';
@@ -1760,20 +1850,27 @@ async function launchSelectedTabs(focusAccountId) {
     return;
   }
 
-  const newlyQueued = [];
+  const expandedTabIds = [];
   for (const acct of toLaunch) {
-    const existed = state.tabs.has(acct.id);
-    const tab = ensureTabMounted(acct.id);
+    for (const tabId of getLaunchTabIdsForAccount(acct)) {
+      expandedTabIds.push(tabId);
+    }
+  }
+
+  const newlyQueued = [];
+  for (const tabId of expandedTabIds) {
+    const existed = state.tabs.has(tabId);
+    const tab = ensureTabMounted(tabId);
     if (!existed || !tab.started) {
-      newlyQueued.push(acct.id);
+      newlyQueued.push(tabId);
     }
   }
 
   setViewMode('workspace');
 
   const targetFocus =
-    focusAccountId ||
-    (state.activeTabId && state.tabs.has(state.activeTabId) ? state.activeTabId : toLaunch[0].id);
+    (focusAccountId && state.tabs.has(focusAccountId) ? focusAccountId : '') ||
+    (state.activeTabId && state.tabs.has(state.activeTabId) ? state.activeTabId : expandedTabIds[0]);
 
   selectTab(targetFocus);
 

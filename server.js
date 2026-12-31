@@ -657,6 +657,60 @@ app.post('/api/ulinc/:accountId/clear-session', express.json({ limit: '32kb' }),
   return res.json({ ok: true });
 });
 
+app.get('/api/ulinc/:accountId/linked-profiles', async (req, res) => {
+  const caller = await verifyApprovedBearer(req);
+  if (!caller.ok) return res.status(caller.status).json({ error: caller.error });
+
+  const { accountId } = req.params;
+  const account = await getAuthorizedAccount(accountId, caller.uid, true);
+  if (!account) return res.status(404).json({ error: 'Account not found' });
+
+  try {
+    const sessSnap = await adminDb.collection('ulincSessions').doc(accountId).get();
+    if (!sessSnap.exists) {
+      return res.json({ ok: false, profiles: [], error: 'Not signed into Ulinc yet' });
+    }
+    const sessData = sessSnap.data() || {};
+    if (!sessData.authenticated || !sessData.cookiesJson) {
+      return res.json({ ok: false, profiles: [], error: 'Session not authenticated' });
+    }
+    const rawCookies = JSON.parse(sessData.cookiesJson);
+    const cookieHeader = Object.entries(rawCookies)
+      .map(([k, v]) => `${k}=${typeof v === 'string' ? v : v && v.value ? v.value : ''}`)
+      .filter((p) => !p.endsWith('='))
+      .join('; ');
+
+    const accRes = await fetch(`${ULINC_ORIGIN}/accounts/`, {
+      headers: {
+        Cookie: cookieHeader,
+        'User-Agent': BROWSER_UA,
+        Accept: 'text/html'
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10000)
+    });
+
+    if (accRes.status >= 300 && accRes.status < 400) {
+      return res.json({ ok: false, expired: true, profiles: [] });
+    }
+    if (!accRes.ok) {
+      return res.json({ ok: false, profiles: [], error: `Ulinc /accounts/ returned HTTP ${accRes.status}` });
+    }
+
+    const html = await accRes.text();
+    const parsed = ulincInboxReader.parseLinkedAccountsFromHtml(html);
+    const profiles = parsed.map((p) => ({
+      accountId: p.accountId,
+      name: p.name,
+      entryUrl: `/u/${encodeURIComponent(accountId)}/p/${encodeURIComponent(p.accountId)}/all/`
+    }));
+
+    return res.json({ ok: true, profiles });
+  } catch (err) {
+    return res.status(502).json({ ok: false, profiles: [], error: err.message });
+  }
+});
+
 function isSafeUlincEntryPath(urlPath) {
   const p = String(urlPath || '').trim();
   if (!p || !p.startsWith('/')) return false;
